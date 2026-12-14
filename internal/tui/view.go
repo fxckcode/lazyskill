@@ -21,23 +21,31 @@ var (
 )
 
 var helpText = strings.Join([]string{
-	"1 / 2 / 3             Focus Skills, Agents, Versions",
+	"1 / 2 / 3 / 4         Focus Skills, Agents, Versions, Preview",
 	"Tab / Shift+Tab       Cycle focus forward / back",
 	"j / k, ↑ / ↓          Select next / previous row",
 	"/                     Filter skills by name or description",
 	"Enter / Esc           Leave filter; Esc again clears it",
 	"g                     Switch between global and project",
 	"Space / s             Share or unshare the selected agent",
+	"S                     Batch share or unshare in active scope",
 	"i                     Import and link the selected skill",
+	"I / U                 Install from Git / update from upstream",
+	"n / R / x             Create / rename / delete a stored skill",
+	"e                     Edit the skill in your editor",
+	"D                     Doctor and repair broken store links",
 	"u                     Save changes as a Git version",
 	"Enter / c             Restore the selected version",
+	"v                     Pin or clear a comparison version",
+	"[ / ]                 Switch Content, Diff, and Info tabs",
 	"J / K                 Scroll preview or diff",
 	"PgUp / PgDn           Scroll by page",
-	"r                     Rescan skills",
+	"r / Esc               Rescan skills / cancel scan",
+	"!                     Show full error details",
 	"?                     Toggle help (Esc closes it)",
 	"q / Ctrl+C            Quit",
 	"",
-	"Badges: G global · P project · S store · L linked agents",
+	"Badges: G global · P project · S store · L linked · * dirty",
 }, "\n")
 
 type layout struct {
@@ -64,6 +72,21 @@ func (m *Model) View() string {
 		content := box("lazyskill · Keybindings", lines[start:], width, m.helpRows()+3, true)
 		return lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center, content)
 	}
+	if m.dialog != nil {
+		d := m.dialog
+		width := min(m.width-4, 76)
+		lines := wrap(d.detail, width-4)
+		if d.submit != nil && !d.confirm {
+			lines = append(lines, clip("> "+inline(d.text)+"▏", width-4), "", "Enter confirm · Esc cancel · Ctrl+U clear")
+		}
+		if d.submit == nil {
+			lines = append(lines, "", "j/k or Page Up/Down · Esc close")
+		}
+		rows := min(len(lines), m.height-5)
+		start := min(d.offset, max(0, len(lines)-rows))
+		overlay := box(inline(d.title), lines[start:], width, rows+3, true)
+		return lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center, overlay)
+	}
 
 	l := m.layout()
 	skillTitle := "[1] Skills"
@@ -83,17 +106,21 @@ func (m *Model) View() string {
 	versions := box("[3] Versions", m.versionRows(l.left-4, versionHeight-3), l.left, versionHeight, m.focus == versionsPane)
 	left := lipgloss.JoinVertical(lipgloss.Left, skills, sharing, versions)
 
-	title := "Preview"
-	if m.focus == versionsPane {
-		title = "Diff"
-	}
+	active := []string{"[1 Content]", "[2 Diff]", "[3 Info]"}[m.tabs]
+	title := "[4] Preview · " + active
 	lines := m.previewLines()
 	offset := min(m.previewOffset, max(0, len(lines)-m.previewRows()))
-	right := box(title, lines[offset:], l.right, l.body, false)
-	hints := "lazyskill · ? help · Tab focus · / filter · i import · g scope · s share · u save · q quit"
+	right := box(title, lines[offset:], l.right, l.body, m.focus == previewPane)
+	hints := "lazyskill · ? help · ! error · Tab focus · [/] tabs · i import · n new · S share · q quit"
 	status := m.status
 	if status == "" {
 		status = "Ready · " + m.project
+	}
+	if m.loading {
+		status = "Scanning skills… · Esc cancel"
+	}
+	if m.busy != "" {
+		status = m.busy + "…"
 	}
 	statusStyle := faint
 	if m.failed {
@@ -133,7 +160,11 @@ func (m *Model) skillRows(width, height int) []string {
 	for i := start; i < end; i++ {
 		skill := m.skills[m.matches[i]]
 		badges, linked := skillBadges(skill)
-		rows = append(rows, listRow(skill.Name, fmt.Sprintf(" [%s] %dL", badges, linked), width, i == cursor))
+		dirty := ""
+		if m.dirty[skill.StorePath] {
+			dirty = "*"
+		}
+		rows = append(rows, listRow(skill.Name, fmt.Sprintf(" [%s%s] %dL", badges, dirty, linked), width, i == cursor))
 	}
 	return rows
 }
@@ -172,6 +203,9 @@ func (m *Model) agentRows(width, height int) []string {
 			status = " [local]"
 			if installation.PointsToStore {
 				status = " [linked]"
+			}
+			if installation.Broken {
+				status = " [broken]"
 			}
 		}
 		rows = append(rows, listRow(agent.Name, status, width, i == cursor))
@@ -214,7 +248,7 @@ func listRow(label, suffix string, width int, selected bool) string {
 }
 
 func (m *Model) previewLines() []string {
-	if m.focus == versionsPane {
+	if m.tabs == 1 {
 		if m.diff == "" {
 			return []string{"No version diff to display"}
 		}
@@ -224,12 +258,23 @@ func (m *Model) previewLines() []string {
 	if skill == nil {
 		return []string{"No skill selected", "", "Install a skill in an agent directory,", "then press r to rescan."}
 	}
+	if m.tabs == 0 {
+		if len(skill.Installations) != 0 && skill.Installations[0].Broken {
+			return wrap(skill.Installations[0].BrokenReason, m.layout().right-4)
+		}
+		return wrap(skill.Content, m.layout().right-4)
+	}
 	lines := []string{inline(skill.Name)}
 	if skill.Description != "" {
 		lines = append(lines, "", skill.Description)
 	}
 	if skill.InStore {
 		lines = append(lines, "", "Store: "+skill.StorePath)
+		if m.dirty[skill.StorePath] {
+			lines = append(lines, "Git: unsaved changes (*)")
+		} else {
+			lines = append(lines, "Git: no unsaved changes")
+		}
 	} else {
 		lines = append(lines, "", "Store: not imported (i to import)")
 	}
@@ -247,6 +292,8 @@ func (m *Model) previewLines() []string {
 			}
 			entry := fmt.Sprintf("  %s (%s)", agentName, installation.Scope)
 			switch {
+			case installation.Broken:
+				entry += " [broken]"
 			case installation.PointsToStore:
 				entry += " [linked to store]"
 			case installation.IsSymlink:
@@ -255,9 +302,12 @@ func (m *Model) previewLines() []string {
 				entry += " [local]"
 			}
 			lines = append(lines, entry)
+			lines = append(lines, "    "+installation.Path)
+			if installation.IsSymlink {
+				lines = append(lines, "    → "+installation.SymlinkTarget)
+			}
 		}
 	}
-	lines = append(lines, "", "── SKILL.md ──", "", skill.Content)
 	return wrap(strings.Join(lines, "\n"), m.layout().right-4)
 }
 

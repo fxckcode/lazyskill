@@ -1,0 +1,258 @@
+package tui
+
+import (
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+
+	tea "github.com/charmbracelet/bubbletea"
+)
+
+type dialog struct {
+	title, text, detail string
+	offset              int
+	confirm             bool
+	submit              func(string) tea.Cmd
+}
+
+type editorResult struct{ err error }
+type operationResult struct {
+	text string
+	err  error
+}
+
+func (m *Model) handleDialog(key tea.KeyMsg) tea.Cmd {
+	d := m.dialog
+	switch key.Type {
+	case tea.KeyEsc:
+		m.dialog = nil
+		return nil
+	case tea.KeyEnter:
+		if d.submit == nil {
+			m.dialog = nil
+		} else if !d.confirm {
+			m.dialog = nil
+			return d.submit(d.text)
+		}
+		return nil
+	}
+	if d.submit == nil {
+		switch key.String() {
+		case "j", "down":
+			d.offset++
+		case "k", "up":
+			d.offset = max(0, d.offset-1)
+		case "pgdown":
+			d.offset += m.helpRows()
+		case "pgup":
+			d.offset = max(0, d.offset-m.helpRows())
+		}
+		return nil
+	}
+	if d.confirm {
+		switch key.String() {
+		case "y", "Y":
+			m.dialog = nil
+			return d.submit("y")
+		case "n", "N":
+			m.dialog = nil
+		}
+		return nil
+	}
+	switch key.Type {
+	case tea.KeyRunes:
+		d.text += string(key.Runes)
+	case tea.KeySpace:
+		d.text += " "
+	case tea.KeyBackspace:
+		runes := []rune(d.text)
+		if len(runes) > 0 {
+			d.text = string(runes[:len(runes)-1])
+		}
+	case tea.KeyCtrlU:
+		d.text = ""
+	}
+	return nil
+}
+
+func (m *Model) newDialog() {
+	m.dialog = &dialog{title: "New skill", submit: func(name string) tea.Cmd {
+		name = strings.TrimSpace(name)
+		if _, err := m.store.CreateSkill(name, ""); err != nil {
+			m.setStatus("Create failed", err)
+			return nil
+		}
+		m.query = ""
+		m.selectNext = filepath.Join(m.store.Path, name)
+		m.setStatus("Created "+name, nil)
+		return m.refresh()
+	}}
+}
+
+func (m *Model) snapshotDialog() {
+	skill := m.selectedSkill()
+	if skill == nil || !skill.InStore {
+		m.setStatus("Import a skill with i before saving a version", nil)
+		return
+	}
+	if !m.dirty[skill.StorePath] {
+		dirty, err := m.store.IsDirty(storeKey(skill))
+		if err != nil || !dirty {
+			m.setStatus("No changes to save", err)
+			return
+		}
+	}
+	key := storeKey(skill)
+	m.dialog = &dialog{title: "Snapshot commit message", text: "Update " + skill.Name, submit: func(message string) tea.Cmd {
+		return m.perform("Snapshot "+key, func() error { return m.store.UpdateSkill(key, message) })
+	}}
+}
+
+func (m *Model) restoreDialog() {
+	skill, version := m.selectedSkill(), m.selectedVersion()
+	if skill == nil || version == nil {
+		m.setStatus("No version selected", nil)
+		return
+	}
+	key, hash := storeKey(skill), version.Hash
+	m.dialog = &dialog{title: "Restore version", detail: fmt.Sprintf("Restore %s to %s? (y/n)", skill.Name, version.ShortHash), confirm: true,
+		submit: func(string) tea.Cmd {
+			return m.perform("Restore "+key, func() error { return m.store.CheckoutVersion(key, hash) })
+		}}
+}
+
+func (m *Model) deleteDialog() {
+	skill := m.selectedSkill()
+	if skill == nil || !skill.InStore {
+		m.setStatus("No stored skill selected", nil)
+		return
+	}
+	key := storeKey(skill)
+	m.dialog = &dialog{title: "Delete skill", detail: fmt.Sprintf("Delete %s from store and unlink its agents? (y/n)", skill.Name), confirm: true,
+		submit: func(string) tea.Cmd {
+			return m.perform("Delete "+key, func() error { return m.store.DeleteSkill(key, m.home, m.project) })
+		}}
+}
+
+func (m *Model) renameDialog() {
+	skill := m.selectedSkill()
+	if skill == nil || !skill.InStore {
+		m.setStatus("No stored skill selected", nil)
+		return
+	}
+	key := storeKey(skill)
+	m.dialog = &dialog{title: "New skill name", text: key, submit: func(name string) tea.Cmd {
+		name = strings.TrimSpace(name)
+		m.selectNext = filepath.Join(m.store.Path, name)
+		return m.perform("Rename "+key, func() error { return m.store.RenameSkill(key, name, m.home, m.project) })
+	}}
+}
+
+func (m *Model) batchDialog() {
+	skill := m.selectedSkill()
+	if skill == nil || !skill.InStore {
+		m.setStatus("No stored skill selected", nil)
+		return
+	}
+	key, scope := storeKey(skill), m.scope
+	m.dialog = &dialog{title: "All agents · " + scope, detail: "Type share or unshare", submit: func(action string) tea.Cmd {
+		if action != "share" && action != "unshare" {
+			m.setStatus("Enter share or unshare", nil)
+			return nil
+		}
+		return m.perform(action+" "+key, func() error {
+			return m.store.SetAgentLinks(key, "all", scope, m.home, m.project, action == "unshare")
+		})
+	}}
+}
+
+func (m *Model) doctorDialog() {
+	issues, err := m.store.Doctor(m.home, m.project)
+	if err != nil {
+		m.setStatus("Doctor failed", err)
+		return
+	}
+	if len(issues) == 0 {
+		m.dialog = &dialog{title: "Doctor", detail: "No issues found"}
+		return
+	}
+	details := []string{"Remove broken links into the store? (y/n)", ""}
+	for _, issue := range issues {
+		details = append(details, issue.Kind+" · "+issue.Path, issue.Detail)
+	}
+	m.dialog = &dialog{title: "Doctor", detail: strings.Join(details, "\n"), confirm: true, submit: func(string) tea.Cmd {
+		return m.perform("Repair", func() error {
+			_, err := m.store.Repair(m.home, m.project)
+			return err
+		})
+	}}
+}
+
+func (m *Model) installDialog() {
+	m.dialog = &dialog{title: "Install Git skill", detail: "Enter NAME URL [REF]", submit: func(input string) tea.Cmd {
+		fields := strings.Fields(input)
+		if len(fields) < 2 || len(fields) > 3 {
+			m.setStatus("Expected NAME URL [REF]", nil)
+			return nil
+		}
+		ref := ""
+		if len(fields) == 3 {
+			ref = fields[2]
+		}
+		return m.perform("Install "+fields[0], func() error { return m.store.InstallFromGit(fields[1], ref, fields[0]) })
+	}}
+}
+
+func (m *Model) upstreamUpdate() tea.Cmd {
+	skill := m.selectedSkill()
+	if skill == nil || !skill.InStore {
+		m.setStatus("No stored skill selected", nil)
+		return nil
+	}
+	key := storeKey(skill)
+	return m.perform("Upstream update "+key, func() error { return m.store.UpdateFromUpstream(key) })
+}
+
+func (m *Model) editSkill() tea.Cmd {
+	skill := m.selectedSkill()
+	if skill == nil {
+		m.setStatus("No skill selected", nil)
+		return nil
+	}
+	path := skill.StorePath
+	if !skill.InStore && len(skill.Installations) > 0 {
+		path = skill.Installations[0].Path
+	}
+	cmd, err := EditorCommand(path)
+	if err != nil {
+		m.setStatus("Editor failed", err)
+		return nil
+	}
+	return tea.ExecProcess(cmd, func(err error) tea.Msg { return editorResult{err} })
+}
+
+func EditorCommand(path string) (*exec.Cmd, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if info.IsDir() {
+		path = filepath.Join(path, "SKILL.md")
+	}
+	command := os.Getenv("VISUAL")
+	if command == "" {
+		command = os.Getenv("EDITOR")
+	}
+	fields := strings.Fields(command)
+	if len(fields) == 0 {
+		fields = []string{"vi"}
+	}
+	return exec.Command(fields[0], append(fields[1:], path)...), nil
+}
+
+func (m *Model) perform(action string, job func() error) tea.Cmd {
+	m.busy = action
+	return func() tea.Msg { return operationResult{action, job()} }
+}

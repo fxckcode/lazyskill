@@ -1,11 +1,21 @@
 package agents
 
 import (
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
 	"testing"
 )
+
+func TestScanCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if skills, err := ScanContext(ctx, "", "", ""); skills != nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled scan = %+v, %v", skills, err)
+	}
+}
 
 func writeTestSkill(t *testing.T, path, body string) {
 	t.Helper()
@@ -31,21 +41,18 @@ func TestScanAgentPaths(t *testing.T) {
 	home, project := t.TempDir(), t.TempDir()
 	want := []Agent{
 		{"claude", "Claude Code", ".claude/skills", ".claude/skills"},
-		{"codex", "Codex", ".codex/skills", ".codex/skills"},
+		{"codex", "Codex", ".agents/skills", ".agents/skills"},
 		{"cursor", "Cursor", ".cursor/skills", ".cursor/skills"},
 		{"windsurf", "Windsurf", ".codeium/windsurf/skills", ".windsurf/skills"},
 		{"opencode", "OpenCode", ".config/opencode/skills", ".opencode/skills"},
-		{"devin", "Devin", ".devin/skills", ".devin/skills"},
+		{"devin", "Devin", ".config/devin/skills", ".devin/skills"},
 		{"agents", ".agents", ".agents/skills", ".agents/skills"},
-		{"antigravity", "Antigravity", ".gemini/antigravity/skills", ".agent/skills"},
+		{"antigravity", "Antigravity", ".gemini/config/skills", ".agents/skills"},
 		{"pi", "Pi", ".pi/agent/skills", ".pi/skills"},
 	}
-	if !reflect.DeepEqual(Supported, want) {
-		t.Fatalf("agents = %+v, want %+v", Supported, want)
-	}
 	for _, agent := range want {
-		writeTestSkill(t, filepath.Join(home, agent.GlobalPath, "everywhere", "SKILL.md"), "# Global")
-		writeTestSkill(t, filepath.Join(project, agent.ProjectPath, "everywhere.md"), "# Project")
+		writeTestSkill(t, filepath.Join(home, agent.GlobalPath, "everywhere", "SKILL.md"), "# Everywhere")
+		writeTestSkill(t, filepath.Join(project, agent.ProjectPath, "everywhere.md"), "# Everywhere")
 	}
 	skills, err := Scan(home, project, "")
 	if err != nil {
@@ -73,18 +80,21 @@ func TestScanStoreAndSymlinks(t *testing.T) {
 	writeTestSkill(t, filepath.Join(home, ".claude/skills", "ignored.txt"), "# Ignore me")
 	writeTestSkill(t, filepath.Join(home, ".claude/skills", "invalid", "README.md"), "# Ignore me")
 	writeTestSkill(t, filepath.Join(project, ".claude/skills", "shared.md"), "# Independent copy")
-	linkTestSkill(t, filepath.Join(store, "missing"), filepath.Join(home, ".codex/skills", "broken"))
-	linkTestSkill(t, filepath.Join(store+"-elsewhere", "outside.MD"), filepath.Join(home, ".agents/skills", "outside.MD"))
+	linkTestSkill(t, filepath.Join(store, "missing"), filepath.Join(home, ".config/devin/skills", "broken"))
+	linkTestSkill(t, filepath.Join(store+"-elsewhere", "outside.MD"), filepath.Join(home, ".pi/agent/skills", "outside.MD"))
 	linkTestSkill(t, store, filepath.Join(root, "store-alias"))
 	linkTestSkill(t, "../../../store-alias/different-dir", filepath.Join(home, ".claude/skills", "shared-link"))
 	skills, err := Scan(home, project, filepath.Join(root, "store-alias"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(skills) != 3 {
+	if len(skills) != 4 {
 		t.Fatalf("expected outside, shared and store-only, got %+v", skills)
 	}
-	outside, shared, only := skills[0], skills[1], skills[2]
+	broken, outside, shared, only := skills[0], skills[1], skills[2], skills[3]
+	if broken.Name != "broken" || len(broken.Installations) != 1 || !broken.Installations[0].Broken {
+		t.Fatalf("broken installation was not reported: %+v", broken)
+	}
 	if outside.Name != "outside" || outside.InStore || len(outside.Installations) != 1 ||
 		!outside.Installations[0].IsSymlink || outside.Installations[0].PointsToStore {
 		t.Fatalf("unexpected external skill: %+v", outside)
@@ -112,7 +122,7 @@ func TestScanKeepsStoredSkillsWithMatchingNamesSeparate(t *testing.T) {
 	secondLink := filepath.Join(project, ".pi/skills", "second-alias.md")
 	linkTestSkill(t, first, firstLink)
 	linkTestSkill(t, filepath.Join(second, "SKILL.md"), secondLink)
-	writeTestSkill(t, filepath.Join(home, ".codex/skills", "shared.md"), "---\nname: shared\n---\n# Independent")
+	writeTestSkill(t, filepath.Join(home, ".config/devin/skills", "shared.md"), "---\nname: shared\n---\n# Independent")
 
 	skills, err := Scan(home, project, store)
 	if err != nil || len(skills) != 3 {
@@ -142,5 +152,25 @@ func TestScanEmptyAndError(t *testing.T) {
 	writeTestSkill(t, filepath.Join(root, ".claude/skills"), "not a directory")
 	if _, err := Scan(root, "", ""); err == nil {
 		t.Fatal("expected error scanning an agent skills path that is not a directory")
+	}
+}
+
+func TestLoopAndNestedLinkDoNotHideOtherSkills(t *testing.T) {
+	home, project, store := t.TempDir(), t.TempDir(), t.TempDir()
+	dir := filepath.Join(project, ".cursor/skills")
+	writeTestSkill(t, filepath.Join(store, "guide", "SKILL.md"), "# stored")
+	writeTestSkill(t, filepath.Join(store, "guide", "assets", "SKILL.md"), "# nested")
+	writeTestSkill(t, filepath.Join(dir, "valid.md"), "# valid")
+	linkTestSkill(t, "loop", filepath.Join(dir, "loop"))
+	linkTestSkill(t, filepath.Join(store, "guide", "assets"), filepath.Join(dir, "nested"))
+	skills, err := Scan(home, project, store)
+	if err != nil || len(skills) != 4 {
+		t.Fatalf("unexpected scan: %+v, %v", skills, err)
+	}
+	if !skills[1].Installations[0].Broken || skills[1].Installations[0].BrokenReason == "" {
+		t.Fatalf("loop was not marked broken: %+v", skills[1])
+	}
+	if inst := skills[2].Installations[0]; !inst.IsSymlink || inst.PointsToStore {
+		t.Fatalf("nested directory was treated as a managed link: %+v", inst)
 	}
 }

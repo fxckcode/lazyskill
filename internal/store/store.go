@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -35,7 +36,11 @@ func New(path string) *Store {
 }
 
 func (s *Store) git(args ...string) (string, error) {
-	cmd := exec.Command("git", append([]string{"--literal-pathspecs", "-C", s.Path}, args...)...)
+	return s.gitContext(context.Background(), args...)
+}
+
+func (s *Store) gitContext(ctx context.Context, args ...string) (string, error) {
+	cmd := exec.CommandContext(ctx, "git", append([]string{"--literal-pathspecs", "-C", s.Path}, args...)...)
 	out, err := cmd.Output()
 	if err != nil {
 		var exit *exec.ExitError
@@ -48,11 +53,18 @@ func (s *Store) git(args ...string) (string, error) {
 }
 
 func (s *Store) EnsureInit() error {
+	return s.lock(s.ensureInit)
+}
+
+func (s *Store) ensureInit() error {
 	if err := os.MkdirAll(s.Path, 0700); err != nil {
 		return err
 	}
 	if _, err := os.Lstat(filepath.Join(s.Path, ".git")); errors.Is(err, os.ErrNotExist) {
 		if _, err := s.git("init"); err != nil {
+			return err
+		}
+		if _, err := s.git("config", "--local", "core.autocrlf", "false"); err != nil {
 			return err
 		}
 	} else if err != nil {
@@ -89,9 +101,33 @@ func validateName(name string) error {
 	return nil
 }
 
-func (s *Store) ImportSkill(name, sourcePath string, replaceWithSymlink bool) error {
+func (s *Store) ImportSkill(name, sourcePath string, replaceWithSymlink bool, boundary ...string) error {
+	return s.lock(func() error {
+		return s.importSkill(name, sourcePath, replaceWithSymlink, false, boundary...)
+	})
+}
+
+func (s *Store) importSkill(name, sourcePath string, replaceWithSymlink, overwrite bool, boundary ...string) error {
 	if err := validateName(name); err != nil {
 		return err
+	}
+	var scope *os.Root
+	var sourceRel string
+	if len(boundary) > 0 {
+		var err error
+		scope, sourceRel, err = scopedPath(boundary[0], sourcePath)
+		if err != nil {
+			return err
+		}
+		defer scope.Close()
+		entry, err := scope.Lstat(sourceRel)
+		if err != nil {
+			return err
+		}
+		if entry.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("cannot adopt a symlink: %s", sourcePath)
+		}
+		sourcePath = filepath.Join(scope.Name(), sourceRel)
 	}
 	source, err := resolvedAbs(sourcePath)
 	if err != nil {
@@ -112,7 +148,7 @@ func (s *Store) ImportSkill(name, sourcePath string, replaceWithSymlink bool) er
 	} else if !info.Mode().IsRegular() || !strings.EqualFold(filepath.Ext(source), ".md") {
 		return fmt.Errorf("source must be a skill directory or Markdown file: %s", source)
 	}
-	if err := s.EnsureInit(); err != nil {
+	if err := s.ensureInit(); err != nil {
 		return err
 	}
 	root, err := resolvedAbs(s.Path)
@@ -121,7 +157,7 @@ func (s *Store) ImportSkill(name, sourcePath string, replaceWithSymlink bool) er
 	}
 	destination := filepath.Join(root, name)
 	if source == destination {
-		return s.UpdateSkill(name, "Update skill "+name)
+		return fmt.Errorf("store path %s already exists", destination)
 	}
 	if containsPath(source, root) || containsPath(root, source) {
 		return fmt.Errorf("source overlaps the skill store: %s", source)
@@ -130,6 +166,9 @@ func (s *Store) ImportSkill(name, sourcePath string, replaceWithSymlink bool) er
 	msg := "Import skill " + name
 	hasDestination := false
 	if existing, err := os.Lstat(destination); err == nil {
+		if !overwrite {
+			return fmt.Errorf("store path %s already exists; choose a different skill name", destination)
+		}
 		if !existing.IsDir() {
 			return fmt.Errorf("store destination is not a directory: %s", destination)
 		}
@@ -149,9 +188,22 @@ func (s *Store) ImportSkill(name, sourcePath string, replaceWithSymlink bool) er
 		return err
 	}
 	if info.IsDir() {
-		err = copyTree(source, staged)
+		if scope == nil {
+			err = copyTree(source, staged)
+		} else {
+			var sourceRoot *os.Root
+			sourceRoot, err = scope.OpenRoot(sourceRel)
+			if err == nil {
+				err = copyTreeFromRoot(sourceRoot, source, staged)
+				sourceRoot.Close()
+			}
+		}
 	} else {
-		err = copyFile(source, filepath.Join(staged, "SKILL.md"), info.Mode())
+		if scope != nil {
+			err = copyFromRoot(scope, sourceRel, filepath.Join(staged, "SKILL.md"))
+		} else {
+			err = copyFile(source, filepath.Join(staged, "SKILL.md"))
+		}
 		if err == nil {
 			err = os.Chmod(staged, 0755)
 		}
@@ -175,20 +227,46 @@ func (s *Store) ImportSkill(name, sourcePath string, replaceWithSymlink bool) er
 		os.RemoveAll(tmp)
 		return err
 	}
-	if err := s.commitSkill(name, msg); err != nil {
-		return fmt.Errorf("commit imported skill (working copy at %s): %w", destination, err)
+	rollback := func(cause error) error {
+		cleanup := os.RemoveAll(destination)
+		if hasDestination && cleanup == nil {
+			cleanup = os.Rename(backup, destination)
+		}
+		_, revert := s.git("reset", "HEAD", "--", name)
+		if cleanup == nil {
+			cleanup = os.RemoveAll(tmp)
+		}
+		return errors.Join(cause, cleanup, revert)
 	}
-	if err := os.RemoveAll(tmp); err != nil {
-		return err
-	}
+	var finishSource func(bool) error
 	if replaceWithSymlink {
 		target := destination
 		if !info.IsDir() {
 			target = filepath.Join(destination, "SKILL.md")
 		}
-		return replaceSource(sourcePath, target)
+		if scope == nil {
+			scope, err = os.OpenRoot(filepath.Dir(sourcePath))
+			if err != nil {
+				return rollback(err)
+			}
+			defer scope.Close()
+			sourceRel = filepath.Base(sourcePath)
+		}
+		finishSource, err = stageSourceLink(scope, sourceRel, target)
+		if err != nil {
+			return rollback(err)
+		}
 	}
-	return nil
+	if err := s.commitSkill(name, msg); err != nil {
+		if finishSource != nil {
+			err = errors.Join(err, finishSource(false))
+		}
+		return rollback(err)
+	}
+	if finishSource != nil {
+		err = finishSource(true)
+	}
+	return errors.Join(err, os.RemoveAll(tmp))
 }
 
 func containsPath(parent, child string) bool {
@@ -205,38 +283,44 @@ func resolvedAbs(path string) (string, error) {
 }
 
 func copyTree(source, target string) error {
+	root, err := os.OpenRoot(source)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	return copyTreeFromRoot(root, source, target)
+}
+
+func copyTreeFromRoot(root *os.Root, source, target string) error {
 	type directory struct {
 		path string
 		mode fs.FileMode
 	}
 	var dirs []directory
-	err := filepath.WalkDir(source, func(path string, entry fs.DirEntry, walkErr error) error {
+	err := fs.WalkDir(root.FS(), ".", func(rel string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
-		if path != source && strings.EqualFold(entry.Name(), ".git") {
+		path := filepath.Join(source, filepath.FromSlash(rel))
+		if rel != "." && strings.EqualFold(entry.Name(), ".git") {
 			return fmt.Errorf("source skill contains Git metadata: %s", path)
 		}
-		rel, err := filepath.Rel(source, path)
-		if err != nil {
-			return err
-		}
-		dest := filepath.Join(target, rel)
-		info, err := entry.Info()
+		dest := filepath.Join(target, filepath.FromSlash(rel))
+		info, err := root.Lstat(filepath.FromSlash(rel))
 		if err != nil {
 			return err
 		}
 		if entry.IsDir() {
-			if path != source {
+			if rel != "." {
 				if err := os.Mkdir(dest, 0700); err != nil {
 					return err
 				}
 			}
-			dirs = append(dirs, directory{dest, info.Mode().Perm()})
+			dirs = append(dirs, directory{dest, info.Mode().Perm() | 0700})
 			return nil
 		}
 		if info.Mode()&os.ModeSymlink != 0 {
-			link, err := os.Readlink(path)
+			link, err := root.Readlink(filepath.FromSlash(rel))
 			if err != nil {
 				return err
 			}
@@ -251,7 +335,7 @@ func copyTree(source, target string) error {
 		if !info.Mode().IsRegular() {
 			return fmt.Errorf("unsupported file type: %s", path)
 		}
-		return copyFile(path, dest, info.Mode())
+		return copyFromRoot(root, filepath.FromSlash(rel), dest)
 	})
 	if err != nil {
 		return err
@@ -264,13 +348,29 @@ func copyTree(source, target string) error {
 	return nil
 }
 
-func copyFile(source, target string, mode fs.FileMode) error {
-	from, err := os.Open(source)
+func copyFile(source, target string) error {
+	root, err := os.OpenRoot(filepath.Dir(source))
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	return copyFromRoot(root, filepath.Base(source), target)
+}
+
+func copyFromRoot(root *os.Root, source, target string) error {
+	from, err := root.Open(source)
 	if err != nil {
 		return err
 	}
 	defer from.Close()
-	to, err := os.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode.Perm())
+	info, err := from.Stat()
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("source is not a regular file: %s", source)
+	}
+	to, err := os.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_EXCL, info.Mode().Perm())
 	if err != nil {
 		return err
 	}
@@ -278,31 +378,11 @@ func copyFile(source, target string, mode fs.FileMode) error {
 	return errors.Join(err, to.Close())
 }
 
-func replaceSource(source, destination string) error {
-	tmp, err := os.MkdirTemp(filepath.Dir(source), ".lazyskill-")
-	if err != nil {
-		return err
-	}
-	link, backup := filepath.Join(tmp, "link"), filepath.Join(tmp, "backup")
-	if err := os.Symlink(destination, link); err != nil {
-		os.RemoveAll(tmp)
-		return err
-	}
-	if err := os.Rename(source, backup); err != nil {
-		os.RemoveAll(tmp)
-		return err
-	}
-	if err := os.Rename(link, source); err != nil {
-		if restoreErr := os.Rename(backup, source); restoreErr != nil {
-			return errors.Join(err, fmt.Errorf("restore source from %s: %w", backup, restoreErr))
-		}
-		os.RemoveAll(tmp)
-		return err
-	}
-	return os.RemoveAll(tmp)
+func (s *Store) ShareToAgent(skillName, targetDir string, boundary ...string) error {
+	return s.lock(func() error { return s.share(skillName, targetDir, boundary...) })
 }
 
-func (s *Store) ShareToAgent(skillName, targetDir string) error {
+func (s *Store) share(skillName, targetDir string, boundary ...string) error {
 	if err := validateName(skillName); err != nil {
 		return err
 	}
@@ -320,35 +400,47 @@ func (s *Store) ShareToAgent(skillName, targetDir string) error {
 	if !info.IsDir() {
 		return fmt.Errorf("stored skill is not a directory: %s", source)
 	}
-	if err := os.MkdirAll(targetDir, 0755); err != nil {
+	root, target, err := agentPath(targetDir, skillName, true, boundary)
+	if err != nil {
 		return err
 	}
-	target := filepath.Join(targetDir, skillName)
-	if err := os.Symlink(source, target); err != nil {
+	defer root.Close()
+	if err := root.Symlink(source, target); err != nil {
 		if !errors.Is(err, os.ErrExist) {
 			return err
 		}
-		if info, err := os.Lstat(target); err == nil && info.Mode()&os.ModeSymlink != 0 {
-			resolvedTarget, targetErr := resolvedAbs(target)
+		if info, err := root.Lstat(target); err == nil && info.Mode()&os.ModeSymlink != 0 {
+			resolvedTarget, targetErr := resolvedAbs(filepath.Join(root.Name(), target))
 			resolvedSource, sourceErr := resolvedAbs(source)
 			if targetErr == nil && sourceErr == nil && resolvedTarget == resolvedSource {
 				return nil
 			}
 		}
-		return fmt.Errorf("cannot share skill: %s already exists and is not linked to %s", target, source)
+		return fmt.Errorf("cannot share skill: %s already exists and is not linked to %s", filepath.Join(targetDir, skillName), source)
 	}
 	return nil
 }
 
-func (s *Store) UnshareFromAgent(skillName, targetDir string) error {
+func (s *Store) UnshareFromAgent(skillName, targetDir string, boundary ...string) error {
+	return s.lock(func() error { return s.unshare(skillName, targetDir, boundary...) })
+}
+
+func (s *Store) unshare(skillName, targetDir string, boundary ...string) error {
 	if err := validateName(skillName); err != nil {
 		return err
 	}
 	if targetDir == "" {
 		return errors.New("missing agent skills directory")
 	}
-	target := filepath.Join(targetDir, skillName)
-	info, err := os.Lstat(target)
+	root, target, err := agentPath(targetDir, skillName, false, boundary)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	info, err := root.Lstat(target)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
@@ -358,14 +450,18 @@ func (s *Store) UnshareFromAgent(skillName, targetDir string) error {
 	if info.Mode()&os.ModeSymlink == 0 {
 		return fmt.Errorf("cannot unshare skill: %s is not a symlink", target)
 	}
-	return os.Remove(target)
+	return root.Remove(target)
 }
 
 func (s *Store) UpdateSkill(skillName, message string) error {
+	return s.lock(func() error { return s.updateSkill(skillName, message) })
+}
+
+func (s *Store) updateSkill(skillName, message string) error {
 	if err := validateName(skillName); err != nil {
 		return err
 	}
-	if err := s.EnsureInit(); err != nil {
+	if err := s.ensureInit(); err != nil {
 		return err
 	}
 	if strings.TrimSpace(message) == "" {
@@ -374,15 +470,16 @@ func (s *Store) UpdateSkill(skillName, message string) error {
 	return s.commitSkill(skillName, message)
 }
 
-func (s *Store) commitSkill(skillName, message string) error {
-	if _, err := s.git("add", "-f", "-A", "--", skillName); err != nil {
+func (s *Store) commitSkill(skillName, message string, others ...string) error {
+	paths := append([]string{skillName}, others...)
+	if _, err := s.git(append([]string{"add", "-f", "-A", "--"}, paths...)...); err != nil {
 		return err
 	}
-	status, err := s.git("status", "--porcelain", "--", skillName)
+	status, err := s.git(append([]string{"status", "--porcelain", "--"}, paths...)...)
 	if err != nil || status == "" {
 		return err
 	}
-	_, err = s.git("commit", "--only", "-m", message, "--", skillName)
+	_, err = s.git(append([]string{"commit", "--only", "-m", message, "--"}, paths...)...)
 	return err
 }
 
@@ -390,8 +487,8 @@ func (s *Store) History(skillName string) ([]Version, error) {
 	if err := validateName(skillName); err != nil {
 		return nil, err
 	}
-	if err := s.EnsureInit(); err != nil {
-		return nil, err
+	if ready, err := s.initialized(); err != nil || !ready {
+		return []Version{}, err
 	}
 	history, err := s.git("log", "-z", "--format=%H%x00%h%x00%aI%x00%B", "--", skillName)
 	if err != nil {
@@ -429,6 +526,9 @@ func (s *Store) Diff(skillName, hash string) (string, error) {
 	if err := validateName(skillName); err != nil {
 		return "", err
 	}
+	if ready, err := s.initialized(); err != nil || !ready {
+		return "", err
+	}
 	revision, err := s.revision(hash)
 	if err != nil {
 		return "", err
@@ -437,6 +537,10 @@ func (s *Store) Diff(skillName, hash string) (string, error) {
 }
 
 func (s *Store) CheckoutVersion(skillName, hash string) error {
+	return s.lock(func() error { return s.checkoutVersion(skillName, hash) })
+}
+
+func (s *Store) checkoutVersion(skillName, hash string) error {
 	if err := validateName(skillName); err != nil {
 		return err
 	}
@@ -451,15 +555,20 @@ func (s *Store) CheckoutVersion(skillName, hash string) error {
 	if err != nil {
 		return err
 	}
-	status, err := s.git("status", "--porcelain", "--untracked-files=all", "--ignored=matching", "--", skillName)
+	dirty, err := s.IsDirty(skillName)
 	if err != nil {
 		return err
 	}
-	if status != "" {
+	if dirty {
 		return fmt.Errorf("skill %s has unsaved changes; save a snapshot with u before restoring", skillName)
 	}
 	if _, err := s.git("restore", "--source="+revision, "--staged", "--worktree", "--", skillName); err != nil {
-		return err
+		_, rollback := s.git("restore", "--source=HEAD", "--staged", "--worktree", "--", skillName)
+		return errors.Join(err, rollback)
 	}
-	return s.commitSkill(skillName, "Restore skill "+skillName+" to "+strings.TrimSpace(short))
+	if err := s.commitSkill(skillName, "Restore skill "+skillName+" to "+strings.TrimSpace(short)); err != nil {
+		_, rollback := s.git("restore", "--source=HEAD", "--staged", "--worktree", "--", skillName)
+		return errors.Join(err, rollback)
+	}
+	return nil
 }

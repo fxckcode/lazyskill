@@ -30,20 +30,33 @@ func writeSkill(t *testing.T, path, content string) {
 
 func press(m *Model, keys ...string) {
 	for _, key := range keys {
-		m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(key)})
+		deliver(m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(key)})
 	}
 }
 
 func special(m *Model, key tea.KeyType) {
-	m.Update(tea.KeyMsg{Type: key})
+	deliver(m, tea.KeyMsg{Type: key})
+}
+
+func deliver(m *Model, msg tea.Msg) {
+	_, cmd := m.Update(msg)
+	if cmd != nil {
+		deliver(m, cmd())
+	}
+}
+
+func testModel(home, project string, storage *store.Store) *Model {
+	m := New(home, project, storage)
+	deliver(m, m.refresh()())
+	return m
 }
 
 func TestNewModelAndPaneNavigation(t *testing.T) {
 	home, project, storage := newTestPaths(t)
 	writeSkill(t, filepath.Join(home, ".claude/skills/first/SKILL.md"), "# Hello")
 	writeSkill(t, filepath.Join(project, ".agents/skills/second.md"), "# World")
-	m := New(home, project, storage)
-	if m.Init() != nil || m.focus != skillsPane || m.scope != agents.Global || m.selectedSkill().Name != "first" {
+	m := testModel(home, project, storage)
+	if m.focus != skillsPane || m.scope != agents.Global || m.selectedSkill().Name != "first" {
 		t.Fatalf("unexpected initial state: %+v", m)
 	}
 	if _, err := os.Stat(storage.Path); !os.IsNotExist(err) {
@@ -85,9 +98,9 @@ func TestNewModelAndPaneNavigation(t *testing.T) {
 
 func TestFilteringAndRescan(t *testing.T) {
 	home, project, storage := newTestPaths(t)
-	writeSkill(t, filepath.Join(project, ".codex/skills/alpha.md"), "# Alpha")
-	writeSkill(t, filepath.Join(project, ".codex/skills/beta.md"), "---\nname: beta\ndescription: Quick reference\n---\n")
-	m := New(home, project, storage)
+	writeSkill(t, filepath.Join(project, ".cursor/skills/alpha.md"), "# Alpha")
+	writeSkill(t, filepath.Join(project, ".cursor/skills/beta.md"), "---\nname: beta\ndescription: Quick reference\n---\n")
+	m := testModel(home, project, storage)
 	press(m, "2", "/", "QUICK")
 	if !m.filter || m.focus != skillsPane || len(m.matches) != 1 || m.selectedSkill().Name != "beta" {
 		t.Fatalf("filter did not select a case-insensitive description match: %+v", m)
@@ -120,7 +133,7 @@ func TestAdoptShareUnshareAndScope(t *testing.T) {
 	home, project, storage := newTestPaths(t)
 	source := filepath.Join(home, ".claude/skills/guide.md")
 	writeSkill(t, source, "# Guide")
-	m := New(home, project, storage)
+	m := testModel(home, project, storage)
 	m.Update(tea.WindowSizeMsg{Width: 112, Height: 36})
 
 	press(m, "2", "s")
@@ -140,11 +153,11 @@ func TestAdoptShareUnshareAndScope(t *testing.T) {
 		t.Fatal("g did not switch to project scope")
 	}
 	special(m, tea.KeySpace)
-	shared := filepath.Join(project, ".codex/skills/guide")
+	shared := filepath.Join(project, ".agents/skills/guide")
 	if dest, err := os.Readlink(shared); err != nil || dest != filepath.Dir(stored) {
 		t.Fatalf("shared project link = %q, %v", dest, err)
 	}
-	if !strings.Contains(m.View(), "guide [GPS] 2L") || installationFor(m.selectedSkill(), "codex", agents.Project) == nil {
+	if !strings.Contains(m.View(), "guide [GPS] 4L") || installationFor(m.selectedSkill(), "codex", agents.Project) == nil {
 		t.Fatal("sharing did not refresh linked agent and scope badges")
 	}
 	press(m, "s")
@@ -167,7 +180,7 @@ func TestProjectScopeDoesNotMutateMatchingGlobalDirectory(t *testing.T) {
 	if err := storage.ImportSkill("guide", source, false); err != nil {
 		t.Fatal(err)
 	}
-	m := New(home, home+string(filepath.Separator)+".", storage)
+	m := testModel(home, home+string(filepath.Separator)+".", storage)
 	link := filepath.Join(home, ".claude/skills/guide")
 	press(m, "2", "g", "s")
 	if !strings.Contains(m.status, "Press g to switch to global scope") {
@@ -207,7 +220,7 @@ func TestAdoptRefusesAnExistingStorePath(t *testing.T) {
 	local := filepath.Join(project, ".pi/skills/guide.md")
 	const localBody = "# Local copy"
 	writeSkill(t, local, localBody)
-	m := New(home, project, storage)
+	m := testModel(home, project, storage)
 	if skill := m.selectedSkill(); skill == nil || skill.Name != "guide" || skill.InStore {
 		t.Fatalf("expected local guide to be selected, got %+v", skill)
 	}
@@ -231,12 +244,17 @@ func TestVersionDiffAndRestore(t *testing.T) {
 	home, project, storage := newTestPaths(t)
 	source := filepath.Join(project, ".pi/skills/guide/SKILL.md")
 	writeSkill(t, source, "first body\n")
-	m := New(home, project, storage)
+	m := testModel(home, project, storage)
 	press(m, "i")
+	if skill := m.selectedSkill(); skill == nil || !skill.InStore {
+		t.Fatalf("directory import did not succeed: %q (%+v)", m.status, skill)
+	}
 	writeSkill(t, source, "second body\n")
-	press(m, "u", "3")
+	press(m, "u")
+	special(m, tea.KeyEnter)
+	press(m, "3")
 	if len(m.versions) != 2 || !strings.Contains(m.diff, "+second body") {
-		t.Fatalf("expected two versions and an updated diff: %v, %s", m.versions, m.diff)
+		t.Fatalf("expected two versions and an updated diff: %v, %s (status %q)", m.versions, m.diff, m.status)
 	}
 	first := m.versions[1].ShortHash
 	press(m, "j")
@@ -244,6 +262,7 @@ func TestVersionDiffAndRestore(t *testing.T) {
 		t.Fatal("version navigation did not update the diff")
 	}
 	special(m, tea.KeyEnter)
+	press(m, "y")
 	if len(m.versions) != 3 || m.selectedVersion().Message != "Restore skill guide to "+first {
 		t.Fatalf("restoration did not add a commit and refresh history: %+v", m.versions)
 	}
@@ -258,7 +277,7 @@ func TestVersionDiffAndRestore(t *testing.T) {
 
 func TestEmptyAndErrorStatuses(t *testing.T) {
 	home, project, storage := newTestPaths(t)
-	m := New(home, project, storage)
+	m := testModel(home, project, storage)
 	press(m, "i")
 	if m.status != "No skill selected" {
 		t.Fatalf("empty import status = %q", m.status)
@@ -283,7 +302,7 @@ func TestViewAdaptsAndScrolls(t *testing.T) {
 	home, project, storage := newTestPaths(t)
 	writeSkill(t, filepath.Join(project, ".pi/skills/guide/SKILL.md"),
 		strings.Repeat("long preview line · 界\n", 60)+"\x1b[2Jbottom marker")
-	m := New(home, project, storage)
+	m := testModel(home, project, storage)
 	for _, size := range []tea.WindowSizeMsg{{Width: 44, Height: 14}, {Width: 80, Height: 24}, {Width: 110, Height: 32}} {
 		m.Update(size)
 		if got := lipgloss.Width(m.View()); got != size.Width {
@@ -305,11 +324,95 @@ func TestViewAdaptsAndScrolls(t *testing.T) {
 		t.Fatal("Page Down did not reveal a sanitized end of the preview")
 	}
 	press(m, "?")
-	if !m.help || !strings.Contains(m.View(), "Keybindings") || !strings.Contains(m.View(), "Ctrl+C") {
+	if !m.help || !strings.Contains(m.View(), "Keybindings") || !strings.Contains(m.View(), "Cycle focus") {
 		t.Fatal("help should show all keybindings at a normal terminal size")
 	}
 	press(m, "?")
 	if m.help {
 		t.Fatal("? did not dismiss help")
+	}
+}
+
+func TestDuplicateNameImportsPreviewedInstallation(t *testing.T) {
+	home, project, storage := newTestPaths(t)
+	first := filepath.Join(home, ".claude/skills/first.md")
+	second := filepath.Join(project, ".pi/skills/second.md")
+	writeSkill(t, first, "---\nname: deploy\n---\nClaude content")
+	writeSkill(t, second, "---\nname: deploy\n---\nPi content")
+	m := testModel(home, project, storage)
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 26})
+	press(m, "j")
+	if !strings.Contains(m.View(), "Pi content") {
+		t.Fatalf("Pi selection does not show its contents: %+v", m.selectedSkill())
+	}
+	press(m, "i")
+	content, err := os.ReadFile(filepath.Join(storage.Path, "deploy", "SKILL.md"))
+	if err != nil || !strings.Contains(string(content), "Pi content") {
+		t.Fatalf("imported content = %q, %v", content, err)
+	}
+	if info, err := os.Lstat(first); err != nil || !info.Mode().IsRegular() {
+		t.Fatalf("import modified the other agent's copy: %v, %v", info, err)
+	}
+}
+
+func TestPreviewFocusMouseScrollErrorDetailsAndRefresh(t *testing.T) {
+	home, project, storage := newTestPaths(t)
+	path := filepath.Join(project, ".pi/skills/guide/SKILL.md")
+	writeSkill(t, path, strings.Repeat("body\n", 50))
+	m := testModel(home, project, storage)
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 25})
+	press(m, "3")
+	special(m, tea.KeyTab)
+	press(m, "[", "j")
+	if m.focus != previewPane || m.previewOffset != 1 {
+		t.Fatalf("preview focus: %d; offset: %d", m.focus, m.previewOffset)
+	}
+	deliver(m, tea.MouseMsg{Button: tea.MouseButtonWheelDown})
+	if m.previewOffset != 4 {
+		t.Fatalf("mouse scroll offset = %d", m.previewOffset)
+	}
+	m.setStatus("Error", os.ErrPermission)
+	press(m, "!")
+	if !strings.Contains(m.View(), "permission denied") {
+		t.Fatal("error detail was not visible")
+	}
+	special(m, tea.KeyEsc)
+	writeSkill(t, path, "changed externally")
+	_, cmd := m.Update(refreshTick{})
+	if cmd == nil {
+		t.Fatal("idle tick did not schedule a scan")
+	}
+	for _, next := range cmd().(tea.BatchMsg) {
+		if m.loading {
+			deliver(m, next())
+		}
+	}
+	if !strings.Contains(m.View(), "changed externally") {
+		t.Fatal("periodic scan did not update preview")
+	}
+}
+
+func TestCreateRenameAndDeleteDialogs(t *testing.T) {
+	home, project, storage := newTestPaths(t)
+	m := testModel(home, project, storage)
+	press(m, "n", "guide")
+	special(m, tea.KeyEnter)
+	if skill := m.selectedSkill(); skill == nil || skill.Name != "guide" {
+		t.Fatalf("create did not select skill: %+v", skill)
+	}
+	press(m, "R")
+	special(m, tea.KeyCtrlU)
+	press(m, "renamed")
+	special(m, tea.KeyEnter)
+	if key := storeKey(m.selectedSkill()); key != "renamed" {
+		t.Fatalf("renamed key = %s", key)
+	}
+	press(m, "x", "n")
+	if m.selectedSkill() == nil {
+		t.Fatal("cancelled delete removed skill")
+	}
+	press(m, "x", "y")
+	if m.selectedSkill() != nil {
+		t.Fatal("confirmed delete did not remove skill")
 	}
 }

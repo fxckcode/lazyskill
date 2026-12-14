@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -15,7 +17,7 @@ func TestVersion(t *testing.T) {
 	if err := run([]string{"version"}, &output, io.Discard); err != nil {
 		t.Fatal(err)
 	}
-	if got := output.String(); got != "lazyskill v0.1.0\n" {
+	if got := output.String(); got != "lazyskill "+version+"\n" {
 		t.Fatalf("version = %q", got)
 	}
 }
@@ -23,8 +25,9 @@ func TestVersion(t *testing.T) {
 func TestList(t *testing.T) {
 	home, project, store := t.TempDir(), t.TempDir(), t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	for _, path := range []string{
-		filepath.Join(home, ".gemini/antigravity/skills/guide/SKILL.md"),
+		filepath.Join(home, ".gemini/config/skills/guide/SKILL.md"),
 		filepath.Join(project, ".pi/skills/guide.md"),
 		filepath.Join(store, "guide/SKILL.md"),
 		filepath.Join(store, "stored-only/SKILL.md"),
@@ -51,6 +54,7 @@ func TestList(t *testing.T) {
 func TestEmptyListAndErrors(t *testing.T) {
 	home, project := t.TempDir(), t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	var output bytes.Buffer
 	if err := run([]string{"list", "--dir", project}, &output, io.Discard); err != nil {
 		t.Fatal(err)
@@ -62,5 +66,41 @@ func TestEmptyListAndErrors(t *testing.T) {
 		if err := run(args, io.Discard, io.Discard); err == nil {
 			t.Errorf("expected an error for %v", args)
 		}
+	}
+}
+
+func TestLifecycleCLIJSON(t *testing.T) {
+	home, project, store := t.TempDir(), t.TempDir(), filepath.Join(t.TempDir(), "store")
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	call := func(args ...string) string {
+		t.Helper()
+		var out bytes.Buffer
+		if err := run(append([]string{"--dir", project, "--store", store, "--json"}, args...), &out, io.Discard); err != nil {
+			t.Fatal(err)
+		}
+		if !json.Valid(out.Bytes()) {
+			t.Fatalf("%v produced invalid JSON: %s", args, out.String())
+		}
+		return strings.TrimSpace(out.String())
+	}
+	if got := call("list"); got != "[]" {
+		t.Fatalf("empty list: %s", got)
+	}
+	if got := call("doctor"); got != "[]" {
+		t.Fatalf("empty doctor: %s", got)
+	}
+	call("create", "guide", "--description", "A test skill")
+	if got := call("show", "guide"); !strings.Contains(got, "A test skill") {
+		t.Fatalf("show: %s", got)
+	}
+	if got := call("history", "guide"); !strings.Contains(got, "Create skill guide") {
+		t.Fatalf("history: %s", got)
+	}
+	call("rename", "guide", "renamed")
+	call("delete", "renamed")
+	var usage usageError
+	if err := run([]string{"list", "--bad-flag"}, io.Discard, io.Discard); !errors.As(err, &usage) {
+		t.Fatalf("expected usage error for invalid flag, got %v", err)
 	}
 }

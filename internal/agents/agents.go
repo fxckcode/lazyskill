@@ -2,6 +2,7 @@ package agents
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -24,13 +25,13 @@ type Agent struct {
 
 var Supported = []Agent{
 	{"claude", "Claude Code", ".claude/skills", ".claude/skills"},
-	{"codex", "Codex", ".codex/skills", ".codex/skills"},
+	{"codex", "Codex", ".agents/skills", ".agents/skills"},
 	{"cursor", "Cursor", ".cursor/skills", ".cursor/skills"},
 	{"windsurf", "Windsurf", ".codeium/windsurf/skills", ".windsurf/skills"},
 	{"opencode", "OpenCode", ".config/opencode/skills", ".opencode/skills"},
-	{"devin", "Devin", ".devin/skills", ".devin/skills"},
+	{"devin", "Devin", ".config/devin/skills", ".devin/skills"},
 	{"agents", ".agents", ".agents/skills", ".agents/skills"},
-	{"antigravity", "Antigravity", ".gemini/antigravity/skills", ".agent/skills"},
+	{"antigravity", "Antigravity", ".gemini/config/skills", ".agents/skills"},
 	{"pi", "Pi", ".pi/agent/skills", ".pi/skills"},
 }
 
@@ -50,6 +51,8 @@ type Installation struct {
 	IsSymlink            bool
 	SymlinkTarget        string
 	PointsToStore        bool
+	Broken               bool
+	BrokenReason         string
 }
 
 type Skill struct {
@@ -59,11 +62,42 @@ type Skill struct {
 	Installations              []Installation
 }
 
+func (s Skill) Identity() string {
+	if s.InStore {
+		return s.StorePath
+	}
+	if len(s.Installations) != 0 {
+		return s.Installations[0].Path
+	}
+	return s.Name
+}
+
+// StoreKeyForTarget accepts either a skill directory or its standalone manifest.
+func StoreKeyForTarget(root, target string) string {
+	if root == "" {
+		return ""
+	}
+	rel, err := filepath.Rel(root, target)
+	if err != nil || rel == "." || !filepath.IsLocal(rel) {
+		return ""
+	}
+	key, child, nested := strings.Cut(rel, string(filepath.Separator))
+	if key == ".git" || (nested && child != "SKILL.md") {
+		return ""
+	}
+	return key
+}
+
 func Scan(homeDir, projectDir, storeDir string) ([]Skill, error) {
+	return ScanContext(context.Background(), homeDir, projectDir, storeDir)
+}
+
+func ScanContext(ctx context.Context, homeDir, projectDir, storeDir string) ([]Skill, error) {
 	var skills []*Skill
 	storedByKey := make(map[string]*Skill)
 	storedByName := make(map[string][]*Skill)
-	localByName := make(map[string]*Skill)
+	type localIdentity struct{ name, content string }
+	localSkills := make(map[localIdentity]*Skill)
 	storeRoot := ""
 	if storeDir != "" {
 		resolved, err := filepath.EvalSymlinks(storeDir)
@@ -75,10 +109,18 @@ func Scan(homeDir, projectDir, storeDir string) ([]Skill, error) {
 			if err != nil {
 				return nil, err
 			}
+		} else {
+			storeRoot, err = filepath.Abs(storeDir)
+			if err != nil {
+				return nil, err
+			}
 		}
 	}
 
 	collect := func(dir, agentID, scope string) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if dir == "" {
 			return nil
 		}
@@ -90,44 +132,64 @@ func Scan(homeDir, projectDir, storeDir string) ([]Skill, error) {
 			return err
 		}
 		for _, entry := range entries {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if entry.Name() == ".git" {
 				continue
 			}
 			path := filepath.Join(dir, entry.Name())
 			installation := Installation{AgentID: agentID, Scope: scope, Path: path}
 			linkedKey := ""
+			recordBroken := func(err error) {
+				if agentID == "" {
+					return
+				}
+				installation.Broken, installation.BrokenReason = true, err.Error()
+				target := installation.SymlinkTarget
+				if target != "" && !filepath.IsAbs(target) {
+					target = filepath.Join(filepath.Dir(path), target)
+				}
+				if target, absErr := filepath.Abs(target); absErr == nil && installation.SymlinkTarget != "" {
+					linkedKey = StoreKeyForTarget(storeRoot, target)
+				}
+				skill := storedByKey[linkedKey]
+				if skill == nil {
+					name := strings.TrimSuffix(entry.Name(), filepath.Ext(entry.Name()))
+					skill = &Skill{Name: name}
+					skills = append(skills, skill)
+				}
+				skill.Installations = append(skill.Installations, installation)
+			}
 			info, err := os.Lstat(path)
 			if err != nil {
-				return err
+				recordBroken(err)
+				continue
 			}
 			if info.Mode()&os.ModeSymlink != 0 {
 				installation.IsSymlink = true
 				installation.SymlinkTarget, err = os.Readlink(path)
 				if err != nil {
-					return err
-				}
-				resolved, err := filepath.EvalSymlinks(path)
-				if errors.Is(err, os.ErrNotExist) {
+					recordBroken(err)
 					continue
 				}
+				resolved, err := filepath.EvalSymlinks(path)
 				if err != nil {
-					return err
+					recordBroken(err)
+					continue
 				}
 				if storeRoot != "" {
 					resolved, err = filepath.Abs(resolved)
 					if err != nil {
 						return err
 					}
-					rel, err := filepath.Rel(storeRoot, resolved)
-					installation.PointsToStore = err == nil && rel != "." && rel != ".." &&
-						!strings.HasPrefix(rel, ".."+string(filepath.Separator))
-					if installation.PointsToStore {
-						linkedKey, _, _ = strings.Cut(rel, string(filepath.Separator))
-					}
+					linkedKey = StoreKeyForTarget(storeRoot, resolved)
+					installation.PointsToStore = linkedKey != "" && storedByKey[linkedKey] != nil
 				}
 				info, err = os.Stat(resolved)
 				if err != nil {
-					return err
+					recordBroken(err)
+					continue
 				}
 			}
 
@@ -136,10 +198,14 @@ func Scan(homeDir, projectDir, storeDir string) ([]Skill, error) {
 				file = filepath.Join(path, "SKILL.md")
 				info, err = os.Stat(file)
 				if errors.Is(err, os.ErrNotExist) {
+					if installation.IsSymlink {
+						recordBroken(err)
+					}
 					continue
 				}
 				if err != nil {
-					return err
+					recordBroken(err)
+					continue
 				}
 			} else {
 				ext := filepath.Ext(fallback)
@@ -153,7 +219,8 @@ func Scan(homeDir, projectDir, storeDir string) ([]Skill, error) {
 			}
 			content, err := os.ReadFile(file)
 			if err != nil {
-				return err
+				recordBroken(err)
+				continue
 			}
 			name, description := metadata(content, fallback)
 			if agentID == "" {
@@ -168,10 +235,11 @@ func Scan(homeDir, projectDir, storeDir string) ([]Skill, error) {
 				skill = candidates[0]
 			}
 			if skill == nil {
-				skill = localByName[name]
+				key := localIdentity{name, string(content)}
+				skill = localSkills[key]
 				if skill == nil {
 					skill = &Skill{Name: name, Description: description, Content: string(content)}
-					localByName[name] = skill
+					localSkills[key] = skill
 					skills = append(skills, skill)
 				}
 			}

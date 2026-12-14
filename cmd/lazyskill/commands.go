@@ -1,0 +1,219 @@
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"text/tabwriter"
+
+	"github.com/fxckcode/lazyskill/internal/agents"
+	"github.com/fxckcode/lazyskill/internal/store"
+	"github.com/fxckcode/lazyskill/internal/tui"
+)
+
+type commandOptions struct {
+	json, keepCopy, fix, upstream                 bool
+	name, ref, description, message, agent, scope string
+}
+
+func (o commandOptions) run(command string, args []string, home, project string, storage *store.Store, out, stderr io.Writer) error {
+	arity := map[string][2]int{
+		"list": {0, 0}, "show": {1, 1}, "import": {1, 1}, "install": {1, 1}, "create": {1, 1},
+		"edit": {1, 1}, "rename": {2, 2}, "delete": {1, 1}, "share": {1, 1}, "unshare": {1, 1},
+		"update": {1, 1}, "history": {1, 1}, "diff": {1, 3}, "checkout": {2, 2}, "restore": {2, 2}, "doctor": {0, 0},
+	}
+	limit, known := arity[command]
+	if !known {
+		return usageError{fmt.Errorf("unknown command %q (try --help)", command)}
+	}
+	if len(args) < limit[0] || len(args) > limit[1] {
+		return usageError{fmt.Errorf("wrong number of arguments for %s (try --help)", command)}
+	}
+	encode := json.NewEncoder(out)
+	writeText := func(key, text string) error {
+		if o.json {
+			return encode.Encode(map[string]string{key: text})
+		}
+		_, err := fmt.Fprintln(out, text)
+		return err
+	}
+	var name string
+	if len(args) > 0 {
+		name = args[0]
+	}
+	var err error
+	switch command {
+	case "list":
+		skills, err := agents.Scan(home, project, storage.Path)
+		if err != nil {
+			return err
+		}
+		if o.json {
+			return encode.Encode(skills)
+		}
+		return printSkills(out, skills)
+	case "show", "edit":
+		skills, err := agents.Scan(home, project, storage.Path)
+		if err != nil {
+			return err
+		}
+		skill, err := findSkill(skills, name)
+		if err != nil {
+			return err
+		}
+		if command == "show" {
+			if o.json {
+				return encode.Encode(skill)
+			}
+			return writeText("content", skill.Content)
+		}
+		path := skill.Identity()
+		editor, err := tui.EditorCommand(path)
+		if err != nil {
+			return err
+		}
+		editor.Stdin, editor.Stdout, editor.Stderr = os.Stdin, stderr, stderr
+		if err := editor.Run(); err != nil {
+			return err
+		}
+	case "import":
+		name = o.name
+		if name == "" {
+			info, err := os.Stat(args[0])
+			if err != nil {
+				return err
+			}
+			name = filepath.Base(args[0])
+			if !info.IsDir() {
+				name = strings.TrimSuffix(name, filepath.Ext(name))
+			}
+		}
+		boundary := []string(nil)
+		if !o.keepCopy {
+			switch {
+			case under(project, args[0]):
+				boundary = []string{project}
+			case under(home, args[0]):
+				boundary = []string{home}
+			default:
+				return errors.New("source is outside the project and home; use --keep-copy to import without changing it")
+			}
+		}
+		err = storage.ImportSkill(name, args[0], !o.keepCopy, boundary...)
+	case "install":
+		name = o.name
+		if name == "" {
+			name = strings.TrimSuffix(filepath.Base(strings.TrimSuffix(args[0], "/")), ".git")
+		}
+		err = storage.InstallFromGit(args[0], o.ref, name)
+	case "create":
+		path, err := storage.CreateSkill(name, o.description)
+		if err != nil {
+			return err
+		}
+		return writeText("path", path)
+	case "rename":
+		err = storage.RenameSkill(name, args[1], home, project)
+	case "delete":
+		err = storage.DeleteSkill(name, home, project)
+	case "share", "unshare":
+		if o.agent == "" {
+			return usageError{errors.New("specify --agent ID or --agent all")}
+		}
+		err = storage.SetAgentLinks(name, o.agent, o.scope, home, project, command == "unshare")
+	case "update":
+		if o.upstream {
+			err = storage.UpdateFromUpstream(name)
+		} else {
+			err = storage.UpdateSkill(name, o.message)
+		}
+	case "history":
+		history, err := storage.History(name)
+		if err != nil {
+			return err
+		}
+		if o.json {
+			return encode.Encode(history)
+		}
+		tab := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
+		for _, version := range history {
+			subject, _, _ := strings.Cut(version.Message, "\n")
+			fmt.Fprintf(tab, "%s\t%s\t%s\n", version.ShortHash, version.Date.Format("2006-01-02"), subject)
+		}
+		return tab.Flush()
+	case "diff":
+		var diff string
+		switch len(args) {
+		case 1:
+			diff, err = storage.WorkingDiff(name)
+		case 2:
+			diff, err = storage.Diff(name, args[1])
+		case 3:
+			diff, err = storage.DiffRange(name, args[1], args[2])
+		}
+		if err != nil {
+			return err
+		}
+		return writeText("diff", diff)
+	case "restore", "checkout":
+		err = storage.CheckoutVersion(name, args[1])
+	case "doctor":
+		check := storage.Doctor
+		empty := "No issues found"
+		if o.fix {
+			check, empty = storage.Repair, "No managed broken links to repair"
+		}
+		issues, err := check(home, project)
+		if err != nil {
+			return err
+		}
+		if o.json {
+			return encode.Encode(issues)
+		}
+		if len(issues) == 0 {
+			return writeText("message", empty)
+		}
+		for _, issue := range issues {
+			if _, err := fmt.Fprintf(out, "%s: %s (%s)\n", issue.Kind, issue.Path, issue.Detail); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return writeText("result", command+" "+name+": ok")
+}
+
+func under(root, path string) bool {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return false
+	}
+	rel, err := filepath.Rel(root, abs)
+	return err == nil && filepath.IsLocal(rel)
+}
+
+func findSkill(skills []agents.Skill, query string) (agents.Skill, error) {
+	var matches []agents.Skill
+	for _, skill := range skills {
+		if skill.InStore && filepath.Base(skill.StorePath) == query || skill.Identity() == query {
+			return skill, nil
+		}
+		if skill.Name == query {
+			matches = append(matches, skill)
+		}
+	}
+	if len(matches) == 1 {
+		return matches[0], nil
+	}
+	if len(matches) == 0 {
+		return agents.Skill{}, fmt.Errorf("skill %q not found", query)
+	}
+	return agents.Skill{}, fmt.Errorf("skill %q is ambiguous; use its store key or full installation path", query)
+}

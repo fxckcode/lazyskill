@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -38,6 +39,7 @@ func gitRun(t *testing.T, s *Store, args ...string) string {
 func TestEnsureInitAndEmptyHistory(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("HOME", root)
+	t.Setenv("USERPROFILE", root)
 	path, err := DefaultPath()
 	if err != nil || path != filepath.Join(root, ".local/share/lazyskill/store") {
 		t.Fatalf("default store path = %q, %v", path, err)
@@ -65,6 +67,9 @@ func TestEnsureInitAndEmptyHistory(t *testing.T) {
 }
 
 func TestImportPreservesDirectoryPermissions(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX directory permissions")
+	}
 	root := t.TempDir()
 	s := New(filepath.Join(root, "store"))
 	source := filepath.Join(root, "private-skill")
@@ -87,7 +92,7 @@ func TestImportPreservesDirectoryPermissions(t *testing.T) {
 	for path, want := range map[string]os.FileMode{
 		s.Path:                           0700,
 		filepath.Join(s.Path, "private"): 0710,
-		filepath.Join(s.Path, "private", "assets"): 0500,
+		filepath.Join(s.Path, "private", "assets"): 0700,
 	} {
 		info, err := os.Stat(path)
 		if err != nil {
@@ -213,6 +218,8 @@ func TestSnapshotsIncludeGloballyIgnoredAssets(t *testing.T) {
 	source := filepath.Join(root, "source")
 	writeFile(t, filepath.Join(source, "SKILL.md"), "# Guide")
 	writeFile(t, filepath.Join(source, "initial.asset"), "included on import")
+	writeFile(t, filepath.Join(source, ".gitignore"), "private.note\n")
+	writeFile(t, filepath.Join(source, "private.note"), "included despite skill gitignore")
 	ignored, err := exec.Command("git", "-C", s.Path, "check-ignore", "--", "guide/initial.asset").CombinedOutput()
 	if err != nil || strings.TrimSpace(string(ignored)) != "guide/initial.asset" {
 		t.Fatalf("expected global exclude to match the initial asset, got %q, %v", ignored, err)
@@ -222,6 +229,9 @@ func TestSnapshotsIncludeGloballyIgnoredAssets(t *testing.T) {
 	}
 	if got := gitRun(t, s, "show", "HEAD:guide/initial.asset"); got != "included on import" {
 		t.Fatalf("initial snapshot has wrong asset contents: %q", got)
+	}
+	if got := gitRun(t, s, "show", "HEAD:guide/private.note"); got != "included despite skill gitignore" {
+		t.Fatalf("snapshot omitted a file ignored by the skill: %q", got)
 	}
 	writeFile(t, filepath.Join(s.Path, "guide", "later.asset"), "included on update")
 	if err := s.UpdateSkill("guide", "Save new asset"); err != nil {
@@ -276,7 +286,7 @@ func TestRestoreRejectsUnsavedChanges(t *testing.T) {
 	}
 }
 
-func TestImportMarkdownAndReplaceStoredSnapshot(t *testing.T) {
+func TestImportMarkdownAndRefuseReplacingStoredSnapshot(t *testing.T) {
 	root := t.TempDir()
 	s := New(filepath.Join(root, "store"))
 	const name = "-guide [draft]"
@@ -289,18 +299,13 @@ func TestImportMarkdownAndReplaceStoredSnapshot(t *testing.T) {
 	assertContent(t, filepath.Join(source, "SKILL.md"), "# Original\n")
 	file := filepath.Join(root, name+".md")
 	writeFile(t, file, "# From Markdown\n")
-	if err := s.ImportSkill(name, file, true); err != nil {
-		t.Fatal(err)
+	if err := s.ImportSkill(name, file, true); err == nil || !strings.Contains(err.Error(), "already exists") {
+		t.Fatalf("expected existing store path error, got %v", err)
 	}
 	stored := filepath.Join(s.Path, name)
-	if link, err := os.Readlink(file); err != nil || link != filepath.Join(stored, "SKILL.md") {
-		t.Fatalf("Markdown replacement symlink = %q, %v", link, err)
-	}
 	assertContent(t, file, "# From Markdown\n")
-	if _, err := os.Stat(filepath.Join(stored, "asset.txt")); !os.IsNotExist(err) {
-		t.Fatalf("re-import left a stale asset: %v", err)
-	}
-	if history, err := s.History(name); err != nil || len(history) != 2 || history[0].Message != "Update skill "+name {
+	assertContent(t, filepath.Join(stored, "asset.txt"), "to be removed\n")
+	if history, err := s.History(name); err != nil || len(history) != 1 || history[0].Message != "Import skill "+name {
 		t.Fatalf("unexpected re-import history: %v, %v", history, err)
 	}
 }

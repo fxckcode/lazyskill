@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -19,11 +20,17 @@ import (
 	"github.com/fxckcode/lazyskill/internal/tui"
 )
 
-const version = "v0.1.0"
+var version = "dev"
+
+type usageError struct{ error }
 
 func main() {
 	if err := run(os.Args[1:], os.Stdout, os.Stderr); err != nil {
 		fmt.Fprintln(os.Stderr, "lazyskill:", err)
+		var usage usageError
+		if errors.As(err, &usage) {
+			os.Exit(2)
+		}
 		os.Exit(1)
 	}
 }
@@ -33,30 +40,40 @@ func run(args []string, stdout, stderr io.Writer) error {
 	flags.SetOutput(stderr)
 	projectDir := flags.String("dir", ".", "project directory to scan")
 	storeDir := flags.String("store", "", "Git store directory (default ~/.local/share/lazyskill/store)")
+	opts := commandOptions{}
+	flags.BoolVar(&opts.json, "json", false, "emit structured JSON")
+	flags.StringVar(&opts.name, "name", "", "store key for import/install")
+	flags.StringVar(&opts.ref, "ref", "", "Git branch, tag or commit to install")
+	flags.StringVar(&opts.description, "description", "", "description for create")
+	flags.StringVar(&opts.message, "message", "", "snapshot commit message")
+	flags.StringVar(&opts.agent, "agent", "", "target agent ID or all")
+	flags.StringVar(&opts.scope, "scope", agents.Global, "sharing scope (global or project)")
+	flags.BoolVar(&opts.keepCopy, "keep-copy", false, "do not replace the imported source with a link")
+	flags.BoolVar(&opts.fix, "fix", false, "remove broken links into the store")
+	flags.BoolVar(&opts.upstream, "upstream", false, "merge changes from the installed Git upstream")
 	flags.Usage = func() {
-		fmt.Fprintln(flags.Output(), "Usage: lazyskill [flags] [list|version]")
+		fmt.Fprintln(flags.Output(), "Usage: lazyskill [flags] [command [arguments]]")
+		fmt.Fprintln(flags.Output(), "Commands: list, show, import, install, create, edit, rename, delete, share, unshare, update, history, diff, checkout, restore, doctor, version")
 		flags.PrintDefaults()
 	}
-	if err := flags.Parse(args); err != nil {
+	if err := flags.Parse(interspersed(flags, args)); err != nil {
 		return flagResult(err)
 	}
 	command := ""
+	var parameters []string
 	if flags.NArg() > 0 {
 		command = flags.Arg(0)
-		if err := flags.Parse(flags.Args()[1:]); err != nil {
-			return flagResult(err)
-		}
-		if flags.NArg() > 0 {
-			return fmt.Errorf("unexpected argument %q", flags.Arg(0))
-		}
+		parameters = flags.Args()[1:]
 	}
-	switch command {
-	case "version":
+	if command == "version" {
+		if len(parameters) != 0 {
+			return usageError{errors.New("version takes no arguments")}
+		}
+		if opts.json {
+			return json.NewEncoder(stdout).Encode(map[string]string{"version": version})
+		}
 		_, err := fmt.Fprintln(stdout, "lazyskill", version)
 		return err
-	case "", "list":
-	default:
-		return fmt.Errorf("unknown command %q (try --help)", command)
 	}
 
 	home, err := os.UserHomeDir()
@@ -84,24 +101,44 @@ func run(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	if command == "list" {
-		skills, err := agents.Scan(home, project, path)
-		if err != nil {
-			return err
-		}
-		return printSkills(stdout, skills)
+	storage := store.New(path)
+	if command != "" {
+		return opts.run(command, parameters, home, project, storage, stdout, stderr)
 	}
-
-	model := tui.New(home, project, store.New(path))
-	_, err = tea.NewProgram(model, tea.WithAltScreen(), tea.WithOutput(stdout)).Run()
+	model := tui.New(home, project, storage)
+	_, err = tea.NewProgram(model, tea.WithAltScreen(), tea.WithMouseCellMotion(), tea.WithOutput(stdout)).Run()
 	return err
+}
+
+func interspersed(flags *flag.FlagSet, args []string) []string {
+	var switches, parameters []string
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			parameters = append(parameters, args[i+1:]...)
+			break
+		}
+		if !strings.HasPrefix(arg, "-") || arg == "-" {
+			parameters = append(parameters, arg)
+			continue
+		}
+		switches = append(switches, arg)
+		name, _, assigned := strings.Cut(strings.TrimLeft(arg, "-"), "=")
+		if found := flags.Lookup(name); found != nil && !assigned {
+			if b, ok := found.Value.(interface{ IsBoolFlag() bool }); (!ok || !b.IsBoolFlag()) && i+1 < len(args) {
+				i++
+				switches = append(switches, args[i])
+			}
+		}
+	}
+	return append(append(switches, "--"), parameters...)
 }
 
 func flagResult(err error) error {
 	if errors.Is(err, flag.ErrHelp) {
 		return nil
 	}
-	return err
+	return usageError{err}
 }
 
 func printSkills(out io.Writer, skills []agents.Skill) error {
