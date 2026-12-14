@@ -1,0 +1,204 @@
+package store
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func writeFile(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func assertContent(t *testing.T, path, want string) {
+	t.Helper()
+	got, err := os.ReadFile(path)
+	if err != nil || string(got) != want {
+		t.Fatalf("read %s = %q, %v; want %q", path, got, err, want)
+	}
+}
+
+func gitRun(t *testing.T, s *Store, args ...string) string {
+	t.Helper()
+	out, err := s.git(args...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.TrimSpace(out)
+}
+
+func TestEnsureInitAndEmptyHistory(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("HOME", root)
+	path, err := DefaultPath()
+	if err != nil || path != filepath.Join(root, ".local/share/lazyskill/store") {
+		t.Fatalf("default store path = %q, %v", path, err)
+	}
+	s := New(path)
+	if err := s.EnsureInit(); err != nil {
+		t.Fatal(err)
+	}
+	if name, email := gitRun(t, s, "config", "--local", "user.name"), gitRun(t, s, "config", "--local", "user.email"); name != "lazyskill" || email != "lazyskill@local" {
+		t.Fatalf("unexpected default Git identity: %q <%s>", name, email)
+	}
+	gitRun(t, s, "config", "--local", "user.name", "Custom")
+	if err := s.EnsureInit(); err != nil {
+		t.Fatal(err)
+	}
+	if name := gitRun(t, s, "config", "--local", "user.name"); name != "Custom" {
+		t.Fatalf("identity unexpectedly overridden: %q", name)
+	}
+	if count := gitRun(t, s, "rev-list", "--count", "HEAD"); count != "1" {
+		t.Fatalf("expected one initial commit, found %s", count)
+	}
+	if versions, err := s.History("missing"); err != nil || len(versions) != 0 {
+		t.Fatalf("empty history: %v, %v", versions, err)
+	}
+}
+
+func TestImportShareUpdateDiffAndRestore(t *testing.T) {
+	root := t.TempDir()
+	s := New(filepath.Join(root, "store"))
+	source := filepath.Join(root, "source")
+	writeFile(t, filepath.Join(source, "SKILL.md"), "version one\n")
+	writeFile(t, filepath.Join(source, "scripts", "helper.txt"), "first helper\n")
+	if err := s.ImportSkill("guide", source, true); err != nil {
+		t.Fatal(err)
+	}
+	stored := filepath.Join(s.Path, "guide")
+	if link, err := os.Readlink(source); err != nil || link != stored {
+		t.Fatalf("replaced source link = %q, %v", link, err)
+	}
+	agentDir := filepath.Join(root, "project", ".agent", "skills")
+	shared := filepath.Join(agentDir, "guide")
+	for i := 0; i < 2; i++ {
+		if err := s.ShareToAgent("guide", agentDir); err != nil {
+			t.Fatal(err)
+		}
+	}
+	assertContent(t, filepath.Join(shared, "scripts", "helper.txt"), "first helper\n")
+	writeFile(t, filepath.Join(shared, "SKILL.md"), "version two\n")
+	writeFile(t, filepath.Join(stored, "extra.txt"), "new asset\n")
+	if err := os.Remove(filepath.Join(stored, "scripts", "helper.txt")); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(s.Path, "unrelated"), "not part of this skill")
+	gitRun(t, s, "add", "--", "unrelated")
+	if err := s.UpdateSkill("guide", "Second version\n\nDetails"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpdateSkill("guide", "no-op"); err != nil {
+		t.Fatal(err)
+	}
+	if diff := gitRun(t, s, "diff", "--cached", "--name-only"); diff != "unrelated" {
+		t.Fatalf("other staged changes were lost or committed: %q", diff)
+	}
+	history, err := s.History("guide")
+	if err != nil || len(history) != 2 {
+		t.Fatalf("expected two skill commits: %v, %v", history, err)
+	}
+	if history[0].Message != "Second version\n\nDetails" || history[1].Message != "Import skill guide" ||
+		history[1].Date.IsZero() || !strings.HasPrefix(history[1].Hash, history[1].ShortHash) {
+		t.Fatalf("unexpected version metadata: %+v", history)
+	}
+	diff, err := s.Diff("guide", history[0].Hash)
+	if err != nil || !strings.Contains(diff, "+version two") || !strings.Contains(diff, "guide/extra.txt") {
+		t.Fatalf("skill diff = %q, %v", diff, err)
+	}
+	if err := s.CheckoutVersion("guide", history[1].Hash); err != nil {
+		t.Fatal(err)
+	}
+	assertContent(t, filepath.Join(shared, "SKILL.md"), "version one\n")
+	assertContent(t, filepath.Join(source, "scripts", "helper.txt"), "first helper\n")
+	if _, err := os.Stat(filepath.Join(shared, "extra.txt")); !os.IsNotExist(err) {
+		t.Fatalf("restore did not remove later asset: %v", err)
+	}
+	if latest, err := s.History("guide"); err != nil || len(latest) != 3 ||
+		latest[0].Message != "Restore skill guide to "+history[1].ShortHash {
+		t.Fatalf("restore did not preserve history: %v, %v", latest, err)
+	}
+	if err := s.UnshareFromAgent("guide", agentDir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(shared); !os.IsNotExist(err) {
+		t.Fatalf("unshare left a link: %v", err)
+	}
+	assertContent(t, filepath.Join(stored, "SKILL.md"), "version one\n")
+}
+
+func TestImportMarkdownAndReplaceStoredSnapshot(t *testing.T) {
+	root := t.TempDir()
+	s := New(filepath.Join(root, "store"))
+	const name = "-guide [draft]"
+	source := filepath.Join(root, "initial-skill")
+	writeFile(t, filepath.Join(source, "SKILL.md"), "# Original\n")
+	writeFile(t, filepath.Join(source, "asset.txt"), "to be removed\n")
+	if err := s.ImportSkill(name, source, false); err != nil {
+		t.Fatal(err)
+	}
+	assertContent(t, filepath.Join(source, "SKILL.md"), "# Original\n")
+	file := filepath.Join(root, name+".md")
+	writeFile(t, file, "# From Markdown\n")
+	if err := s.ImportSkill(name, file, true); err != nil {
+		t.Fatal(err)
+	}
+	stored := filepath.Join(s.Path, name)
+	if link, err := os.Readlink(file); err != nil || link != filepath.Join(stored, "SKILL.md") {
+		t.Fatalf("Markdown replacement symlink = %q, %v", link, err)
+	}
+	assertContent(t, file, "# From Markdown\n")
+	if _, err := os.Stat(filepath.Join(stored, "asset.txt")); !os.IsNotExist(err) {
+		t.Fatalf("re-import left a stale asset: %v", err)
+	}
+	if history, err := s.History(name); err != nil || len(history) != 2 || history[0].Message != "Update skill "+name {
+		t.Fatalf("unexpected re-import history: %v, %v", history, err)
+	}
+}
+
+func TestRejectedStoreOperationsPreserveData(t *testing.T) {
+	root := t.TempDir()
+	s := New(filepath.Join(root, "store"))
+	source := filepath.Join(root, "source.md")
+	writeFile(t, source, "original")
+	for _, name := range []string{"", ".", "..", "a/b", "a\\b", ".git", "/absolute"} {
+		if err := s.ImportSkill(name, source, true); err == nil {
+			t.Errorf("expected import to reject skill name %q", name)
+		}
+	}
+	if err := s.ImportSkill("missing", filepath.Join(root, "missing"), true); err == nil {
+		t.Fatal("expected nonexistent import to fail")
+	}
+	if err := s.ImportSkill("skill", source, false); err != nil {
+		t.Fatal(err)
+	}
+	agentDir := filepath.Join(root, "agent")
+	target := filepath.Join(agentDir, "skill")
+	writeFile(t, filepath.Join(target, "SKILL.md"), "agent original")
+	if err := s.ShareToAgent("skill", agentDir); err == nil {
+		t.Fatal("sharing should not overwrite an existing skill")
+	}
+	if err := s.UnshareFromAgent("skill", agentDir); err == nil {
+		t.Fatal("unsharing should not remove a real skill")
+	}
+	assertContent(t, filepath.Join(target, "SKILL.md"), "agent original")
+	assertContent(t, source, "original")
+	if err := s.ShareToAgent("missing", agentDir); err == nil {
+		t.Fatal("sharing should reject a missing store skill")
+	}
+	if err := s.UnshareFromAgent("missing", agentDir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Diff("skill", "--help"); err == nil {
+		t.Fatal("expected invalid diff revision to fail")
+	}
+	if err := s.CheckoutVersion("skill", "HEAD^"); err == nil {
+		t.Fatal("expected restore to reject a revision without the skill")
+	}
+}
