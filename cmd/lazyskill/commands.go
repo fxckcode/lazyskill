@@ -16,24 +16,24 @@ import (
 )
 
 type commandOptions struct {
-	json, keepCopy, fix, upstream, force          bool
-	name, ref, description, message, agent, scope string
+	json, keepCopy, fix, upstream, force, includeUndetected, check, all, messageSet bool
+	name, ref, description, message, agent, scope                                   string
 }
 
 var commandUsage = map[string]string{
-	"list": "", "show": "<key|path>", "edit": "<key|path>", "version": "",
+	"agents": "", "list": "", "show": "<key|path>", "edit": "<key|path>", "version": "",
 	"import": "<path> [--name KEY] [--keep-copy]", "install": "<url> [--name KEY] [--ref REF]",
 	"create": "<key> [--description TEXT]", "rename": "<old-key> <new-key> [--force]", "delete": "<key> [--force]", "duplicate": "<key> <new-key>",
-	"share": "<key> --agent ID|all [--scope global|project]", "unshare": "<key> --agent ID|all [--scope global|project]",
-	"update": "<key> [--message TEXT | --upstream]", "history": "<key>", "diff": "<key> [<from> [<to>]]",
+	"share": "<key> --agent ID|all [--scope global|project] [--include-undetected]", "unshare": "<key> --agent ID|all [--scope global|project] [--include-undetected]",
+	"update": "[<key> | --all] [--message TEXT | --upstream | --check]", "history": "<key>", "diff": "<key> [<from> [<to>]]",
 	"checkout": "<key> <commit>", "restore": "<key> <commit>", "doctor": "[--fix]",
 }
 
 func (o commandOptions) run(command string, args []string, home, project string, storage *store.Store, out, stderr io.Writer) error {
 	arity := map[string][2]int{
-		"list": {0, 0}, "show": {1, 1}, "import": {1, 1}, "install": {1, 1}, "create": {1, 1},
+		"agents": {0, 0}, "list": {0, 0}, "show": {1, 1}, "import": {1, 1}, "install": {1, 1}, "create": {1, 1},
 		"edit": {1, 1}, "rename": {2, 2}, "delete": {1, 1}, "duplicate": {2, 2}, "share": {1, 1}, "unshare": {1, 1},
-		"update": {1, 1}, "history": {1, 1}, "diff": {1, 3}, "checkout": {2, 2}, "restore": {2, 2}, "doctor": {0, 0},
+		"update": {0, 1}, "history": {1, 1}, "diff": {1, 3}, "checkout": {2, 2}, "restore": {2, 2}, "doctor": {0, 0},
 	}
 	limit, known := arity[command]
 	if !known {
@@ -44,6 +44,15 @@ func (o commandOptions) run(command string, args []string, home, project string,
 	}
 	if o.force && command != "rename" && command != "delete" {
 		return usageError{errors.New("--force is only supported by rename and delete")}
+	}
+	if o.includeUndetected && command != "share" && command != "unshare" {
+		return usageError{errors.New("--include-undetected is only supported by share and unshare")}
+	}
+	if (o.check || o.all) && command != "update" {
+		return usageError{errors.New("--check and --all are only supported by update")}
+	}
+	if command == "update" && ((o.all && len(args) != 0) || (!o.all && len(args) != 1) || (o.all && !o.upstream && !o.check) || ((o.upstream || o.check) && (o.message != "" || o.messageSet)) || (o.check && o.upstream)) {
+		return usageError{errors.New("invalid update arguments or flag combination")}
 	}
 	encode := json.NewEncoder(out)
 	writeText := func(key, text string) error {
@@ -59,6 +68,29 @@ func (o commandOptions) run(command string, args []string, home, project string,
 	}
 	var err error
 	switch command {
+	case "agents":
+		detected := agents.Detect(home, project)
+		if o.json {
+			return encode.Encode(detected)
+		}
+		tab := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
+		fmt.Fprintln(tab, "ID\tName\tStatus\tEvidence\tGlobal Path\tProject Path")
+		for _, d := range detected {
+			evidence := "-"
+			if d.BinaryPath != "" {
+				evidence = "binary: " + d.BinaryPath
+			}
+			if d.ConfigPath != "" {
+				if evidence != "-" {
+					evidence += ", "
+				} else {
+					evidence = ""
+				}
+				evidence += "config: " + d.ConfigPath
+			}
+			fmt.Fprintf(tab, "%s\t%s\t%s\t%s\t%s\t%s\n", d.ID, d.Name, d.Status, evidence, d.GlobalDir, d.ProjectDir)
+		}
+		return tab.Flush()
 	case "list":
 		for _, issue := range storage.MetadataIssues() {
 			if _, err := fmt.Fprintf(stderr, "%s: %s (%s)\n", issue.Kind, issue.Path, issue.Detail); err != nil {
@@ -162,14 +194,82 @@ func (o commandOptions) run(command string, args []string, home, project string,
 		if !validAgent {
 			return usageError{fmt.Errorf("unknown agent %q", o.agent)}
 		}
-		results, linkErr := storage.SetAgentLinksResults(name, o.agent, o.scope, home, project, command == "unshare")
+		results, linkErr := storage.SetAgentLinksWithOptions(name, o.agent, o.scope, home, project, command == "unshare", store.LinkOptions{IncludeUndetected: o.includeUndetected})
 		if o.json && o.agent == "all" && results != nil {
 			return errors.Join(linkErr, encode.Encode(results))
 		}
+		if o.agent == "all" {
+			if len(results) == 0 && linkErr == nil && command == "unshare" {
+				_, e := fmt.Fprintf(out, "unshare %s: no managed links in %s\n", name, o.scope)
+				return e
+			}
+			for _, result := range results {
+				if result.Error != "" {
+					_, err = fmt.Fprintf(out, "%s: error (%s) (%s)\n", result.Agent, result.Error, result.Path)
+				} else {
+					_, err = fmt.Fprintf(out, "%s: %s (%s)\n", result.Agent, result.Status, result.Path)
+				}
+				if err != nil {
+					return errors.Join(linkErr, err)
+				}
+			}
+			return linkErr
+		}
 		err = linkErr
 	case "update":
+		if o.check {
+			if o.all {
+				results, checkErr := storage.CheckAllUpstreams()
+				if o.json {
+					return errors.Join(checkErr, encode.Encode(results))
+				}
+				if len(results) == 0 {
+					_, err = fmt.Fprintln(out, "No stored skills to check.")
+				}
+				for _, result := range results {
+					_, writeErr := fmt.Fprintf(out, "%s: %s\n", result.Key, result.State)
+					err = errors.Join(err, writeErr)
+				}
+				return errors.Join(checkErr, err)
+			}
+			result, checkErr := storage.CheckUpstream(name)
+			if o.json {
+				return errors.Join(checkErr, encode.Encode(result))
+			}
+			_, err = fmt.Fprintf(out, "%s: %s\n", result.Key, result.State)
+			return errors.Join(checkErr, err)
+		}
+		if o.all {
+			results, updateErr := storage.UpdateAllFromUpstream()
+			if o.json {
+				return errors.Join(updateErr, encode.Encode(results))
+			}
+			if len(results) == 0 {
+				_, err = fmt.Fprintln(out, "No stored skills to update.")
+			}
+			for _, result := range results {
+				_, writeErr := fmt.Fprintf(out, "%s: %s\n", result.Key, result.Outcome)
+				err = errors.Join(err, writeErr)
+			}
+			return errors.Join(updateErr, err)
+		}
 		if o.upstream {
-			err = storage.UpdateFromUpstream(name)
+			result, updateErr := storage.UpdateFromUpstreamResult(name)
+			if updateErr != nil {
+				return updateErr
+			}
+			if o.json {
+				return encode.Encode(result)
+			}
+			switch result.Outcome {
+			case store.UpstreamUpdated:
+				_, err = fmt.Fprintf(out, "Updated %s from source (%s -> %s)\n", name, shortHash(result.PreviousCommit), shortHash(result.Commit))
+			case store.UpstreamUpToDate:
+				_, err = fmt.Fprintf(out, "%s is already up to date (%s)\n", name, shortHash(result.Commit))
+			case store.UpstreamPinned:
+				_, err = fmt.Fprintf(out, "%s is pinned to %s (%s); not updated\n", name, result.Ref, shortHash(result.Commit))
+			}
+			return err
 		} else {
 			err = storage.UpdateSkill(name, o.message)
 		}
@@ -215,6 +315,23 @@ func (o commandOptions) run(command string, args []string, home, project string,
 		}
 		if o.json {
 			return encode.Encode(issues)
+		}
+		if !o.fix {
+			if report, err := storage.InspectRegistry(); err == nil && report.Incomplete {
+				if _, err := fmt.Fprintln(out, "Registry verification guide (incomplete registry):"); err != nil {
+					return err
+				}
+				for _, entry := range report.Entries {
+					if _, err := fmt.Fprintf(out, "[%s] %s (%s)\n", entry.Status, entry.Path, entry.Key); err != nil {
+						return err
+					}
+				}
+				for _, step := range report.Guidance {
+					if _, err := fmt.Fprintln(out, step); err != nil {
+						return err
+					}
+				}
+			}
 		}
 		if len(issues) == 0 {
 			return writeText("message", empty)
@@ -263,4 +380,11 @@ func findSkill(skills []agents.Skill, query string) (agents.Skill, error) {
 		return agents.Skill{}, fmt.Errorf("skill %q not found", query)
 	}
 	return agents.Skill{}, fmt.Errorf("skill %q is ambiguous; use its store key or full installation path", query)
+}
+
+func shortHash(hash string) string {
+	if len(hash) > 7 {
+		return hash[:7]
+	}
+	return hash
 }

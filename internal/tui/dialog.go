@@ -11,10 +11,18 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 
+	"github.com/fxckcode/lazyskill/internal/agents"
 	"github.com/fxckcode/lazyskill/internal/store"
 )
 
+type dialogOption struct {
+	label string
+	run   func() tea.Cmd
+}
+
 type dialog struct {
+	options             []dialogOption
+	selected            int
 	title, text, detail string
 	offset              int
 	confirm             bool
@@ -24,12 +32,45 @@ type dialog struct {
 type editorResult struct{ err error }
 type operationResult struct {
 	text            string
+	results         []store.LinkResult
+	resultsTitle    string
 	err             error
 	retryIncomplete func() tea.Cmd
 }
 
 func (m *Model) handleDialog(key tea.KeyMsg) tea.Cmd {
 	d := m.dialog
+	if len(d.options) > 0 {
+		switch key.String() {
+		case "esc":
+			m.dialog = nil
+		case "j", "down":
+			d.selected = min(d.selected+1, len(d.options)-1)
+		case "k", "up":
+			d.selected = max(d.selected-1, 0)
+		case "J":
+			d.offset = min(d.offset+1, m.dialogDetailLimit(d))
+		case "K":
+			d.offset = max(0, d.offset-1)
+		case "pgdown":
+			d.offset = min(d.offset+max(1, m.helpRows()/2), m.dialogDetailLimit(d))
+		case "pgup":
+			d.offset = max(0, d.offset-max(1, m.helpRows()/2))
+		case "enter":
+			m.dialog = nil
+			return d.options[d.selected].run()
+		default:
+			k := key.String()
+			if len(k) == 1 && k[0] >= '1' && k[0] <= '9' {
+				i := int(k[0] - '1')
+				if i < len(d.options) {
+					m.dialog = nil
+					return d.options[i].run()
+				}
+			}
+		}
+		return nil
+	}
 	switch key.Type {
 	case tea.KeyEsc:
 		m.dialog = nil
@@ -99,7 +140,7 @@ func (m *Model) newDialog() {
 func (m *Model) snapshotDialog() tea.Cmd {
 	skill := m.selectedSkill()
 	if skill == nil || !skill.InStore {
-		m.setStatus("Import a skill with i before saving a version", nil)
+		m.setStatus("Import a skill with i before saving a local version", nil)
 		return nil
 	}
 	key, label, storage, identity := storeKey(skill), skill.Name, m.store, skill.Identity()
@@ -113,8 +154,8 @@ func (m *Model) snapshotDialog() tea.Cmd {
 				m.setStatus("No changes to save", err)
 				return
 			}
-			m.dialog = &dialog{title: "Snapshot commit message", text: "Update " + label, submit: func(message string) tea.Cmd {
-				return m.perform("Snapshot "+key, func() error { return storage.UpdateSkill(key, message) })
+			m.dialog = &dialog{title: "Save local version", detail: "Save local edits to this skill's Git history (does not fetch from remote).", text: "Update " + label, submit: func(message string) tea.Cmd {
+				return m.perform("Saved local version of "+key, func() error { return storage.UpdateSkill(key, message) })
 			}}
 		}
 	})
@@ -163,22 +204,129 @@ func (m *Model) renameDialog() {
 	}}
 }
 
-func (m *Model) batchDialog() {
+func (m *Model) openShareFlow() {
 	skill := m.selectedSkill()
-	if skill == nil || !skill.InStore {
-		m.setStatus("No stored skill selected", nil)
+	if skill == nil {
+		m.setStatus("No skill selected", nil)
 		return
 	}
-	key, scope := storeKey(skill), m.scope
-	m.dialog = &dialog{title: "All agents · " + scope, detail: "Type share or unshare", submit: func(action string) tea.Cmd {
-		if action != "share" && action != "unshare" {
-			m.setStatus("Enter share or unshare", nil)
-			return nil
+	if !skill.InStore {
+		m.confirmImportShare(func(m *Model) tea.Cmd { m.shareDialog(); return nil })
+		return
+	}
+	m.shareDialog()
+}
+
+func (m *Model) confirmImportShare(next func(*Model) tea.Cmd) {
+	skill := m.selectedSkill()
+	if skill == nil || len(skill.Installations) == 0 {
+		m.setStatus("No installation to import", nil)
+		return
+	}
+	source := skill.Installations[0]
+	if m.focus == agentsPane {
+		if a := m.selectedAgent(); a != nil {
+			if i := installationFor(skill, a.ID, m.scope); i != nil {
+				source = *i
+			}
 		}
-		return m.perform(action+" "+key, func() error {
-			return m.store.SetAgentLinks(key, "all", scope, m.home, m.project, action == "unshare")
-		})
-	}}
+	}
+	if source.Broken {
+		m.setStatus("Cannot import a broken installation", nil)
+		return
+	}
+	name := source.AgentID
+	if a, ok := agents.AgentByID(source.AgentID); ok {
+		name = a.Name
+	}
+	m.dialog = &dialog{title: "Import & share " + skill.Name, confirm: true, detail: fmt.Sprintf("Source: %s (%s)\nImport into the central store (replacing its source with a managed link) and continue sharing? (y/n)", name, source.Scope), submit: func(string) tea.Cmd { m.afterScan = next; return m.importSkill() }}
+}
+
+func (m *Model) shareDialog() {
+	skill := m.selectedSkill()
+	if skill == nil || !skill.InStore {
+		return
+	}
+	key, name, scope := storeKey(skill), skill.Name, m.scope
+	lines := []string{}
+	if err := store.CheckSymlinkSupport(); err != nil {
+		lines = append(lines, "Warning: "+store.ExplainSymlinkError(err))
+	}
+	locals := []string{}
+	for _, d := range m.detected {
+		if !d.Detected() {
+			continue
+		}
+		badge := "(cfg)"
+		if d.Status == agents.StatusInstalled {
+			badge = "(CLI)"
+		}
+		state := "[--]"
+		if i := installationFor(skill, d.Agent.ID, scope); i != nil {
+			state = "[local - preserved]"
+			if i.PointsToStore {
+				state = "[linked]"
+			}
+			if i.Broken {
+				state = "[broken]"
+			}
+			if !i.PointsToStore && !i.Broken {
+				locals = append(locals, d.Agent.Name)
+			}
+		} else if dir := d.Agent.SkillDir(m.home, m.project, scope); dir != "" {
+			if _, err := os.Lstat(filepath.Join(dir, key)); err == nil {
+				state = "[local - preserved]"
+				locals = append(locals, d.Agent.Name)
+			}
+		}
+		lines = append(lines, d.Agent.Name+" "+badge+" "+state)
+	}
+	if len(lines) == 0 {
+		lines = append(lines, "No CLI agents detected automatically.")
+	}
+	seen := map[string]bool{}
+	for _, a := range agents.Supported {
+		dir := a.SkillDir(m.home, m.project, scope)
+		others := agents.SharedConsumers(a.ID, m.home, m.project, scope)
+		if len(others) == 0 || seen[dir] {
+			continue
+		}
+		seen[dir] = true
+		names := []string{a.Name}
+		for _, o := range others {
+			names = append(names, o.Name)
+		}
+		rel, err := filepath.Rel(map[bool]string{true: m.home, false: m.project}[scope == agents.Global], dir)
+		if err != nil {
+			rel = dir
+		}
+		lines = append(lines, "Shared path: "+strings.Join(names, ", ")+" ("+filepath.ToSlash(rel)+")")
+	}
+	if len(locals) > 0 {
+		lines = append(lines, "Local copies preserved (not overwritten): "+strings.Join(locals, ", "))
+	}
+	run := func(remove, all bool) tea.Cmd {
+		action := "Shared"
+		if remove {
+			action = "Unshared"
+		}
+		m.busy = action + " " + name
+		return func() tea.Msg {
+			results, err := m.store.SetAgentLinksWithOptions(key, "all", scope, m.home, m.project, remove, store.LinkOptions{Detected: m.detected, IncludeUndetected: all})
+			return operationResult{text: action + " " + name, results: results, resultsTitle: name + " (" + scope + ")", err: err}
+		}
+	}
+	options := []dialogOption{}
+	if n := m.detectedCount(); n > 0 {
+		options = append(options, dialogOption{fmt.Sprintf("Share with detected agents (%d)", n), func() tea.Cmd { return run(false, false) }})
+	}
+	options = append(options, dialogOption{fmt.Sprintf("Unshare from %s scope", scope), func() tea.Cmd { return run(true, false) }}, dialogOption{fmt.Sprintf("Share with all supported agents (%d)", len(agents.Supported)), func() tea.Cmd { return run(false, true) }})
+	other := agents.Global
+	if scope == agents.Global {
+		other = agents.Project
+	}
+	options = append(options, dialogOption{"Switch scope to " + other, func() tea.Cmd { m.scope = other; m.shareDialog(); return nil }})
+	m.dialog = &dialog{title: "Share · " + name + " (" + scope + ")", detail: strings.Join(lines, "\n"), options: options}
 }
 
 func (m *Model) duplicateDialog() {
@@ -212,13 +360,21 @@ func (m *Model) showDoctor(issues []store.DoctorIssue, err error) {
 		m.setStatus("Doctor failed", err)
 		return
 	}
-	if len(issues) == 0 {
+	report, reportErr := m.store.InspectRegistry()
+	if len(issues) == 0 && (reportErr != nil || !report.Incomplete) {
 		m.dialog = &dialog{title: "Doctor", detail: "No issues found"}
 		return
 	}
 	details := []string{"Repair store issues and remove broken managed links? (y/n)", ""}
 	for _, issue := range issues {
 		details = append(details, issue.Kind+" · "+issue.Path, issue.Detail)
+	}
+	if reportErr == nil && report.Incomplete {
+		details = append(details, "", "Registry verification guide (incomplete registry):")
+		for _, entry := range report.Entries {
+			details = append(details, "["+entry.Status+"] "+entry.Path+" ("+entry.Key+")")
+		}
+		details = append(details, report.Guidance...)
 	}
 	m.dialog = &dialog{title: "Doctor", detail: strings.Join(details, "\n"), confirm: true, submit: func(string) tea.Cmd {
 		return m.perform("Repair", func() error {
@@ -275,14 +431,63 @@ func (m *Model) installDialog() {
 	}}
 }
 
+type upstreamResult struct {
+	name, key string
+	result    store.UpstreamUpdateResult
+	err       error
+}
+
+type checkUpdatesResult struct {
+	results []store.UpstreamCheckResult
+	err     error
+}
+type batchUpdateResult struct {
+	results []store.UpstreamBatchResult
+	err     error
+}
+
+func shortCommit(hash string) string {
+	if len(hash) > 7 {
+		return hash[:7]
+	}
+	return hash
+}
 func (m *Model) upstreamUpdate() tea.Cmd {
 	skill := m.selectedSkill()
 	if skill == nil || !skill.InStore {
-		m.setStatus("No stored skill selected", nil)
+		m.setStatus("Import a skill first; only Git-installed skills have a remote source", nil)
 		return nil
 	}
-	key := storeKey(skill)
-	return m.perform("Upstream update "+key, func() error { return m.store.UpdateFromUpstream(key) })
+	key, name, identity, storage := storeKey(skill), skill.Name, skill.Identity(), m.store
+	return m.queryStore(func(ctx context.Context) func(*Model) {
+		status, err := storage.UpstreamStatusContext(ctx, key)
+		return func(m *Model) {
+			if current := m.selectedSkill(); current == nil || current.Identity() != identity || m.dialog != nil {
+				return
+			}
+			if err != nil {
+				m.setStatus("Inspect source failed", err)
+				return
+			}
+			if !status.HasSource {
+				m.dialog = &dialog{title: "Update from source · " + name, detail: "No Git source configured.\nThis skill was imported or created locally, so there is no remote repository to update from.\nPress u to save local versions instead."}
+				return
+			}
+			if status.Pinned {
+				m.dialog = &dialog{title: "Update from source · " + name, detail: fmt.Sprintf("Pinned to %s (%s)\n%s\nPinned installs are not updated automatically.", status.Source.Ref, shortCommit(status.Source.Commit), status.Source.URL)}
+				return
+			}
+			if status.Dirty {
+				m.dialog = &dialog{title: "Unsaved local changes · " + name, detail: "Local edits must be saved first.\nSave local version now? (y/n)", confirm: true, submit: func(string) tea.Cmd { return m.snapshotDialog() }}
+				return
+			}
+			m.busy = "Updating " + name + " from source"
+			m.previewCmd = func() tea.Msg {
+				result, err := storage.UpdateFromUpstreamResult(key)
+				return upstreamResult{name: name, key: key, result: result, err: err}
+			}
+		}
+	})
 }
 
 func (m *Model) editSkill() tea.Cmd {
@@ -340,4 +545,66 @@ func (m *Model) performKeyChange(action, selectPath string, job func(bool) error
 		}
 		return result
 	}
+}
+
+func (m *Model) actionsDialog() {
+	labels := []string{"Skills", "Agents", "Versions", "Preview"}
+	skill := m.selectedSkill()
+	detail := "No skill selected"
+	if skill != nil {
+		_, linked := skillBadges(*skill)
+		detail = fmt.Sprintf("%s · stored: %t · dirty: %t · linked agents: %d", skill.Name, skill.InStore, m.dirty[skill.StorePath], linked)
+	}
+	detail += fmt.Sprintf("\nScope: %s · detected agents: %d", m.scope, m.detectedCount())
+	options := []dialogOption{}
+	add := func(label, key string) {
+		options = append(options, dialogOption{label, func() tea.Cmd {
+			msg := tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(key)}
+			if key == " " {
+				msg = tea.KeyMsg{Type: tea.KeySpace}
+			}
+			if key == "enter" {
+				msg = tea.KeyMsg{Type: tea.KeyEnter}
+			}
+			_, cmd := m.Update(msg)
+			return cmd
+		}})
+	}
+	if skill != nil {
+		if !skill.InStore {
+			add("Import into central store (i)", "i")
+			add("Import & share with agents (S)", "S")
+		} else {
+			if m.focus == agentsPane && m.selectedAgent() != nil {
+				add("Toggle share for "+m.selectedAgent().Agent.Name+" (Space)", " ")
+			}
+			add("Share / unshare with agents (S)", "S")
+			if m.dirty[skill.StorePath] {
+				add("Save local version (u)", "u")
+			}
+			if m.upstream != nil && m.upstream.HasSource && !m.upstream.Pinned {
+				add("Update from Git source (U)", "U")
+			}
+			if m.focus == versionsPane && m.selectedVersion() != nil {
+				add("Restore selected version (Enter)", "enter")
+			}
+		}
+		add("Edit skill in editor (e)", "e")
+		if skill.InStore {
+			add("Rename skill (R)", "R")
+			add("Duplicate skill (y)", "y")
+			add("Delete skill (x)", "x")
+		}
+	}
+	add("Check all Git sources for updates (C)", "C")
+	add("Create new skill (n)", "n")
+	add("Install skill from Git (I)", "I")
+	other := agents.Global
+	if m.scope == agents.Global {
+		other = agents.Project
+	}
+	add("Switch sharing scope to "+other+" (g)", "g")
+	add("Toggle undetected agents (a)", "a")
+	add("Doctor & diagnostics (D)", "D")
+	m.dialog = &dialog{title: "Actions · " + labels[m.focus], detail: detail, options: options}
 }

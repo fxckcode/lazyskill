@@ -6,10 +6,98 @@ import (
 	"errors"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/fxckcode/lazyskill/internal/store"
 )
+
+func TestUpdateBulkCheckUsage(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	for _, args := range [][]string{{"list", "--check"}, {"version", "--all"}, {"update"}, {"update", "--all"}, {"update", "key", "--all", "--check"}, {"update", "key", "--check", "--message", "x"}} {
+		t.Run(strings.Join(args, "_"), func(t *testing.T) {
+			var usage usageError
+			if err := run(args, io.Discard, io.Discard); !errors.As(err, &usage) {
+				t.Fatalf("expected usage error, got %v", err)
+			}
+		})
+	}
+	var out bytes.Buffer
+	path := filepath.Join(t.TempDir(), "missing")
+	if err := run([]string{"--store", path, "update", "--check", "--all", "--json"}, &out, io.Discard); err != nil || strings.TrimSpace(out.String()) != "[]" {
+		t.Fatalf("check: %q %v", out.String(), err)
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("store created: %v", err)
+	}
+}
+
+func TestUpdateBulkCLIWithLocalSources(t *testing.T) {
+	if testing.Short() {
+		t.Skip("uses local Git repositories")
+	}
+	root := t.TempDir()
+	t.Setenv("HOME", root)
+	t.Setenv("USERPROFILE", root)
+	upstream := filepath.Join(root, "u")
+	if err := os.Mkdir(upstream, 0700); err != nil {
+		t.Fatal(err)
+	}
+	git := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", upstream}, args...)...)
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("local git: %s: %v", output, err)
+		}
+	}
+	git("init")
+	git("config", "user.name", "test")
+	git("config", "user.email", "test@local")
+	file := filepath.Join(upstream, "SKILL.md")
+	if err := os.WriteFile(file, []byte("base\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	git("add", "SKILL.md")
+	git("commit", "-m", "base")
+	storage := store.New(filepath.Join(root, "s"))
+	for _, key := range []string{"guide", "dirty"} {
+		if err := storage.InstallFromGit(upstream, "", key); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(storage.Path, "dirty", "SKILL.md"), []byte("dirty\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file, []byte("remote\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	git("commit", "-am", "remote")
+	base := []string{"--dir", root, "--store", storage.Path}
+	for _, args := range [][]string{{"update", "guide", "--check"}, {"update", "--check", "--all"}, {"update", "--check", "--all", "--json"}} {
+		var out bytes.Buffer
+		if err := run(append(append([]string{}, base...), args...), &out, io.Discard); err != nil || !strings.Contains(out.String(), "update_available") {
+			t.Fatalf("%v: %q %v", args, out.String(), err)
+		}
+	}
+	var out bytes.Buffer
+	err := run(append(append([]string{}, base...), "update", "--upstream", "--all", "--json"), &out, io.Discard)
+	var results []store.UpstreamBatchResult
+	if !errors.Is(err, store.ErrSkillDirty) || json.Unmarshal(out.Bytes(), &results) != nil || len(results) != 2 {
+		t.Fatalf("partial update: %s %v", out.String(), err)
+	}
+	if results[0].Outcome != store.BatchDirty || results[1].Outcome != store.BatchUpdated {
+		t.Fatalf("outcomes: %+v", results)
+	}
+	out.Reset()
+	err = run(append(append([]string{}, base...), "update", "--upstream", "--all"), &out, io.Discard)
+	if !errors.Is(err, store.ErrSkillDirty) || !strings.Contains(out.String(), "up_to_date") {
+		t.Fatalf("partial text: %q %v", out.String(), err)
+	}
+}
 
 func TestCommandHelpUsageAndPartialBulkOutput(t *testing.T) {
 	for command := range commandUsage {
@@ -36,7 +124,7 @@ func TestCommandHelpUsageAndPartialBulkOutput(t *testing.T) {
 		t.Fatal(err)
 	}
 	var out bytes.Buffer
-	err := run(append(args, "share", "guide", "--agent", "all", "--scope", "project", "--json"), &out, io.Discard)
+	err := run(append(args, "share", "guide", "--agent", "all", "--scope", "project", "--include-undetected", "--json"), &out, io.Discard)
 	var results []struct{ Agent, Error string }
 	if decodeErr := json.Unmarshal(out.Bytes(), &results); err == nil || decodeErr != nil || len(results) != 9 {
 		t.Fatalf("partial share: %s, %v, %v", out.String(), err, decodeErr)
@@ -350,5 +438,289 @@ func TestTrailingValueFlagRequiresArgument(t *testing.T) {
 		if !errors.As(err, &usage) || !strings.Contains(err.Error(), "flag needs an argument: -dir") {
 			t.Fatalf("%v = %v; expected missing argument usage error", args, err)
 		}
+	}
+}
+
+func TestAgentsCommandReadOnly(t *testing.T) {
+	home, project := t.TempDir(), t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("APPDATA", "")
+	t.Setenv("PATH", "")
+	if err := os.MkdirAll(filepath.Join(home, ".claude"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	storage := store.New(filepath.Join(t.TempDir(), "store"))
+
+	var textOut, textErr bytes.Buffer
+	if err := run([]string{"agents", "--dir", project, "--store", storage.Path}, &textOut, &textErr); err != nil {
+		t.Fatalf("agents text mode: %v (stderr=%q)", err, textErr.String())
+	}
+	text := textOut.String()
+	for _, col := range []string{"ID", "Name", "Status", "Evidence", "claude", "config"} {
+		if !strings.Contains(text, col) {
+			t.Fatalf("agents text output missing %q:\n%s", col, text)
+		}
+	}
+
+	var jsonOut, jsonErr bytes.Buffer
+	if err := run([]string{"agents", "--dir", project, "--store", storage.Path, "--json"}, &jsonOut, &jsonErr); err != nil {
+		t.Fatalf("agents json mode: %v (stderr=%q)", err, jsonErr.String())
+	}
+	var detected []struct {
+		ID     string `json:"id"`
+		Status string `json:"status"`
+	}
+	if err := json.Unmarshal(jsonOut.Bytes(), &detected); err != nil {
+		t.Fatalf("decode agents json: %v\n%s", err, jsonOut.String())
+	}
+	statuses := make(map[string]string, len(detected))
+	for _, d := range detected {
+		statuses[d.ID] = d.Status
+	}
+	if statuses["claude"] != "config" {
+		t.Fatalf("claude status = %q, want config", statuses["claude"])
+	}
+	if statuses["codex"] != "not_installed" {
+		t.Fatalf("codex status = %q, want not_installed", statuses["codex"])
+	}
+	if _, err := os.Stat(storage.Path); !os.IsNotExist(err) {
+		t.Fatalf("store initialized by read-only agents command: %v", err)
+	}
+}
+
+func TestIncludeUndetectedRejectedForList(t *testing.T) {
+	var out, errOut bytes.Buffer
+	err := run([]string{"--include-undetected", "list"}, &out, &errOut)
+	var usage usageError
+	if !errors.As(err, &usage) || !strings.Contains(err.Error(), "only supported") {
+		t.Fatalf("expected command-specific usage error, got %v", err)
+	}
+}
+
+func TestBatchShareDetectedDefaultAndCLIOutput(t *testing.T) {
+	home, project, storePath := t.TempDir(), t.TempDir(), filepath.Join(t.TempDir(), "store")
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("APPDATA", "")
+
+	base := []string{"--store", storePath, "--dir", project}
+	if err := run(append(base, "create", "guide"), io.Discard, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", "")
+
+	var out bytes.Buffer
+	if err := run(append(base, "share", "guide", "--agent", "all", "--scope", "project"), &out, io.Discard); err == nil || !strings.Contains(err.Error(), "no CLI agents detected") {
+		t.Fatalf("zero detected share = %q, %v", out.String(), err)
+	}
+
+	out.Reset()
+	if err := run(append(base, "unshare", "guide", "--agent", "all", "--scope", "project"), &out, io.Discard); err != nil || !strings.Contains(out.String(), "unshare guide: no managed links in project") {
+		t.Fatalf("empty smart unshare output = %q, %v", out.String(), err)
+	}
+
+	if err := run(append(base, "share", "guide", "--agent", "pi", "--scope", "project"), io.Discard, io.Discard); err != nil {
+		t.Fatalf("explicit undetected share failed: %v", err)
+	}
+
+	out.Reset()
+	if err := run(append(base, "unshare", "guide", "--agent", "all", "--scope", "project"), &out, io.Discard); err != nil || !strings.Contains(out.String(), "pi: unlinked") {
+		t.Fatalf("smart unshare output = %q, %v", out.String(), err)
+	}
+
+	for _, dir := range []string{
+		filepath.Join(project, ".claude"),
+		filepath.Join(project, ".cursor", "skills", "guide"),
+	} {
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cursorFile := filepath.Join(project, ".cursor", "skills", "guide", "SKILL.md")
+	if err := os.WriteFile(cursorFile, []byte("local copy"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	out.Reset()
+	err := run(append(base, "share", "guide", "--agent", "all", "--scope", "project"), &out, io.Discard)
+	if err == nil || !strings.Contains(out.String(), "claude: linked") || !strings.Contains(out.String(), "cursor: error") {
+		t.Fatalf("text partial share = %q, %v", out.String(), err)
+	}
+	if data, readErr := os.ReadFile(cursorFile); readErr != nil || string(data) != "local copy" {
+		t.Fatalf("local copy modified: %q, %v", data, readErr)
+	}
+
+	out.Reset()
+	err = run(append(base, "share", "guide", "--agent", "all", "--scope", "project", "--json"), &out, io.Discard)
+	var results []struct{ Agent, Status, Error string }
+	if decodeErr := json.Unmarshal(out.Bytes(), &results); err == nil || decodeErr != nil || len(results) != 3 {
+		t.Fatalf("json partial share = %q, %v, %v", out.String(), err, decodeErr)
+	}
+	if results[0].Agent != "claude" || results[0].Status != "linked" ||
+		results[1].Agent != "cursor" || results[1].Status != "error" || !strings.Contains(results[1].Error, "already exists") ||
+		results[2].Agent != "pi" || results[2].Status != "linked" {
+		t.Fatalf("unexpected json results: %+v", results)
+	}
+}
+
+func TestUpdateRejectsMessageWithUpstream(t *testing.T) {
+	o := commandOptions{upstream: true, message: "local"}
+	err := o.run("update", []string{"guide"}, t.TempDir(), t.TempDir(), store.New(t.TempDir()), io.Discard, io.Discard)
+	var usage usageError
+	if !errors.As(err, &usage) {
+		t.Fatalf("expected usage error, got %v", err)
+	}
+}
+
+func TestUpdateUpstreamCLIOutcomes(t *testing.T) {
+	root := t.TempDir()
+	home, project, storePath := filepath.Join(root, "home"), filepath.Join(root, "project"), filepath.Join(root, "store")
+	for _, dir := range []string{home, project} {
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+
+	upstreamDir := filepath.Join(root, "upstream")
+	gitUpstream := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", upstreamDir}, args...)...)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	if err := os.MkdirAll(upstreamDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	gitUpstream("init")
+	gitUpstream("config", "--local", "user.name", "test")
+	gitUpstream("config", "--local", "user.email", "test@local")
+	gitUpstream("config", "--local", "commit.gpgsign", "false")
+	if err := os.WriteFile(filepath.Join(upstreamDir, "SKILL.md"), []byte("base\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	gitUpstream("add", "SKILL.md")
+	gitUpstream("commit", "-m", "Base")
+	base := gitUpstream("rev-parse", "HEAD")
+
+	args := []string{"--store", storePath, "--dir", project}
+	for _, cmdArgs := range [][]string{
+		{"create", "local"},
+		{"install", upstreamDir, "--name", "guide"},
+		{"install", upstreamDir, "--name", "pinned", "--ref", base},
+	} {
+		if err := run(append(append([]string{}, args...), cmdArgs...), io.Discard, io.Discard); err != nil {
+			t.Fatalf("%v: %v", cmdArgs, err)
+		}
+	}
+
+	if err := run(append(args, "update", "local", "--upstream"), io.Discard, io.Discard); err == nil || !strings.Contains(err.Error(), "no Git upstream") {
+		t.Fatalf("local update --upstream = %v", err)
+	}
+
+	var out bytes.Buffer
+	if err := run(append(args, "update", "guide", "--upstream"), &out, io.Discard); err != nil || !strings.Contains(out.String(), "guide is already up to date") {
+		t.Fatalf("up_to_date text = %q, %v", out.String(), err)
+	}
+
+	out.Reset()
+	if err := run(append(args, "update", "guide", "--upstream", "--json"), &out, io.Discard); err != nil {
+		t.Fatalf("up_to_date json: %v", err)
+	}
+	var res struct {
+		Outcome        string `json:"outcome"`
+		PreviousCommit string `json:"previous_commit"`
+		Commit         string `json:"commit"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &res); err != nil || res.Outcome != "up_to_date" {
+		t.Fatalf("up_to_date json = %q, %+v, %v", out.String(), res, err)
+	}
+
+	out.Reset()
+	if err := run(append(args, "update", "pinned", "--upstream"), &out, io.Discard); err != nil || !strings.Contains(out.String(), "pinned is pinned to") {
+		t.Fatalf("pinned text = %q, %v", out.String(), err)
+	}
+
+	if err := os.WriteFile(filepath.Join(storePath, "guide", "SKILL.md"), []byte("dirty\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := run(append(args, "update", "guide", "--upstream"), io.Discard, io.Discard); err == nil || !strings.Contains(err.Error(), "unsaved") {
+		t.Fatalf("dirty update --upstream = %v", err)
+	}
+	if err := run(append(args, "update", "guide", "--message", "local edit"), io.Discard, io.Discard); err != nil {
+		t.Fatalf("local save failed: %v", err)
+	}
+
+	if err := os.WriteFile(filepath.Join(upstreamDir, "extra.txt"), []byte("from upstream\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	gitUpstream("add", "extra.txt")
+	gitUpstream("commit", "-m", "Upstream 1")
+
+	out.Reset()
+	if err := run(append(args, "update", "guide", "--upstream"), &out, io.Discard); err != nil || !strings.Contains(out.String(), "Updated guide from source (") || !strings.Contains(out.String(), "->") {
+		t.Fatalf("updated text = %q, %v", out.String(), err)
+	}
+
+	if err := os.WriteFile(filepath.Join(upstreamDir, "extra2.txt"), []byte("from upstream 2\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	gitUpstream("add", "extra2.txt")
+	gitUpstream("commit", "-m", "Upstream 2")
+
+	out.Reset()
+	if err := run(append(args, "update", "guide", "--upstream", "--json"), &out, io.Discard); err != nil {
+		t.Fatalf("updated json: %v", err)
+	}
+	if err := json.Unmarshal(out.Bytes(), &res); err != nil || res.Outcome != "updated" || res.Commit == res.PreviousCommit {
+		t.Fatalf("updated json = %q, %+v, %v", out.String(), res, err)
+	}
+}
+
+func TestDoctorReportsSymlinkProbeFailure(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Cleanup(store.SetSymlinkProbe(func() error { return errors.New("probe failed") }))
+	var out bytes.Buffer
+	_ = run([]string{"--store", filepath.Join(t.TempDir(), "store"), "doctor", "--json"}, &out, io.Discard)
+	if !strings.Contains(out.String(), "symlink") || !strings.Contains(out.String(), "probe failed") {
+		t.Fatalf("doctor output: %s", out.String())
+	}
+}
+
+func TestDoctorPrintsIncompleteRegistryGuidance(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	root := t.TempDir()
+	missing := filepath.Join(t.TempDir(), "missing")
+	data, err := json.Marshal(map[string]interface{}{"incomplete": true, missing: "guide"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(filepath.Join(root, ".lazyskill-links.json"), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	args := []string{"--store", root, "--dir", t.TempDir(), "doctor"}
+	if err = run(args, &out, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "Registry verification guide") || !strings.Contains(out.String(), "[missing]") {
+		t.Fatalf("output: %s", out.String())
+	}
+	out.Reset()
+	if err = run(append(args, "--json"), &out, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	var issues []store.DoctorIssue
+	if err = json.Unmarshal(out.Bytes(), &issues); err != nil {
+		t.Fatal(err)
 	}
 }

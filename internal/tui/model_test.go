@@ -1,7 +1,11 @@
 package tui
 
 import (
+	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -23,6 +27,93 @@ func newTestPaths(t *testing.T) (home, project string, storage *store.Store) {
 		return path
 	}
 	return canonicalTemp(), canonicalTemp(), store.New(filepath.Join(canonicalTemp(), "store"))
+}
+
+func TestCheckUpdatesDisplaysAvailableResult(t *testing.T) {
+	home, project, storage := newTestPaths(t)
+	m := New(home, project, storage)
+	m.Update(checkUpdatesResult{results: []store.UpstreamCheckResult{{Key: "guide", State: store.CheckUpdateAvailable, CurrentCommit: "12345678", RemoteCommit: "abcdefgh"}}})
+	if m.dialog == nil || m.dialog.title != "Source updates" || m.updates["guide"].State != store.CheckUpdateAvailable {
+		t.Fatalf("missing update result: %#v", m.dialog)
+	}
+}
+
+func TestBulkSourceUpdateFlow(t *testing.T) {
+	if testing.Short() {
+		t.Skip("uses a local Git repository")
+	}
+	home, project, storage := newTestPaths(t)
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	upstream := filepath.Join(t.TempDir(), "u")
+	if err := os.MkdirAll(upstream, 0700); err != nil {
+		t.Fatal(err)
+	}
+	git := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", upstream}, args...)...)
+		output, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("local git: %s: %v", output, err)
+		}
+		return strings.TrimSpace(string(output))
+	}
+	git("init")
+	git("config", "user.name", "test")
+	git("config", "user.email", "test@local")
+	writeSkill(t, filepath.Join(upstream, "SKILL.md"), "base\n")
+	git("add", "SKILL.md")
+	git("commit", "-m", "base")
+	base := git("rev-parse", "HEAD")
+	if _, err := storage.CreateSkill("local", ""); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"guide", "dirty"} {
+		if err := storage.InstallFromGit(upstream, "", key); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := storage.InstallFromGit(upstream, base, "pinned"); err != nil {
+		t.Fatal(err)
+	}
+	writeSkill(t, filepath.Join(storage.Path, "dirty", "SKILL.md"), "dirty\n")
+	writeSkill(t, filepath.Join(upstream, "SKILL.md"), "remote\n")
+	git("commit", "-am", "remote")
+	m := testModel(home, project, storage)
+	m.Update(tea.WindowSizeMsg{Width: 110, Height: 30})
+	if len(m.updates) != 0 {
+		t.Fatal("startup checked sources")
+	}
+	press(m, "C")
+	if m.dialog == nil || m.dialog.title != "Source updates" || m.updates["guide"].State != store.CheckUpdateAvailable {
+		t.Fatalf("check: %+v", m.dialog)
+	}
+	m.dialog = nil
+	for i, index := range m.matches {
+		if m.skills[index].Name == "guide" {
+			m.cursor[skillsPane] = i
+		}
+	}
+	m.tabs = 2
+	if rows := strings.Join(m.skillRows(80, 20), "\n"); !strings.Contains(rows, "↑") {
+		t.Fatalf("no update badge: %s", rows)
+	}
+	if lines := strings.Join(m.previewLines(), "\n"); !strings.Contains(lines, "Update available") {
+		t.Fatalf("no update info: %s", lines)
+	}
+	press(m, "C", "1")
+	if m.dialog == nil || m.dialog.title != "Update results" {
+		t.Fatalf("update dialog: %+v", m.dialog)
+	}
+	if _, ok := m.updates["guide"]; ok {
+		t.Fatal("updated skill still marked available")
+	}
+	for key, want := range map[string]string{"guide": "remote\n", "dirty": "dirty\n", "pinned": "base\n"} {
+		data, err := os.ReadFile(filepath.Join(storage.Path, key, "SKILL.md"))
+		if err != nil || string(data) != want {
+			t.Errorf("%s: %q %v", key, data, err)
+		}
+	}
 }
 
 func writeSkill(t *testing.T, path, content string) {
@@ -60,6 +151,7 @@ func deliver(m *Model, msg tea.Msg) {
 
 func testModel(home, project string, storage *store.Store) *Model {
 	m := New(home, project, storage)
+	m.detect = func(home, project string) []agents.DetectedAgent { return agents.DetectWith("", "", nil) }
 	deliver(m, m.refresh()())
 	return m
 }
@@ -149,11 +241,16 @@ func TestAdoptShareUnshareAndScope(t *testing.T) {
 	m := testModel(home, project, storage)
 	m.Update(tea.WindowSizeMsg{Width: 112, Height: 36})
 
-	press(m, "2", "s")
-	if !strings.Contains(m.status, "before sharing") {
-		t.Fatalf("unimported share status = %q", m.status)
+	press(m, "s")
+	if m.dialog == nil || !m.dialog.confirm {
+		t.Fatal("expected import confirmation")
 	}
-	press(m, "i")
+	press(m, "y")
+	if m.dialog == nil || !strings.HasPrefix(m.dialog.title, "Share ·") {
+		t.Fatal("expected guided share after import")
+	}
+	special(m, tea.KeyEsc)
+	press(m, "2")
 	stored := filepath.Join(storage.Path, "guide", "SKILL.md")
 	if dest, err := os.Readlink(source); err != nil || dest != stored {
 		t.Fatalf("adopted Markdown link = %q, %v", dest, err)
@@ -174,6 +271,10 @@ func TestAdoptShareUnshareAndScope(t *testing.T) {
 		t.Fatal("sharing did not refresh linked agent and scope badges")
 	}
 	press(m, "s")
+	if m.dialog == nil || m.dialog.title != "Unshare shared path" {
+		t.Fatal("expected shared path confirmation")
+	}
+	press(m, "y")
 	if _, err := os.Lstat(shared); !os.IsNotExist(err) {
 		t.Fatalf("unshare did not remove the project link: %v", err)
 	}
@@ -591,5 +692,577 @@ func TestCreateRenameAndDeleteDialogs(t *testing.T) {
 	press(m, "x", "y")
 	if m.selectedSkill() != nil {
 		t.Fatal("confirmed delete did not remove skill")
+	}
+}
+
+func TestDetectedAgentsVisibility(t *testing.T) {
+	home, project, storage := newTestPaths(t)
+	m := New(home, project, storage)
+	m.detected = []agents.DetectedAgent{{Agent: agents.Supported[0], Status: agents.StatusInstalled}, {Agent: agents.Supported[1], Status: agents.StatusNotInstalled}}
+	if len(m.visibleAgents()) != 1 {
+		t.Fatal("expected detected-only view")
+	}
+	press(m, "a")
+	if len(m.visibleAgents()) != 2 {
+		t.Fatal("expected all agents")
+	}
+}
+
+func TestDetectedAgentsSelectionAndFallback(t *testing.T) {
+	home, project, storage := newTestPaths(t)
+	m := New(home, project, storage)
+	all := agents.DetectWith("", "", nil)
+	m.detected = all
+	if len(m.visibleAgents()) != len(agents.Supported) {
+		t.Fatal("zero detections should show all")
+	}
+	all[1].Status = agents.StatusConfigFound
+	all[3].Status = agents.StatusInstalled
+	m.detected = all
+	if len(m.visibleAgents()) != 2 {
+		t.Fatal("expected two detected agents")
+	}
+	m.cursor[agentsPane] = 1
+	press(m, "a")
+	if m.selectedAgent().Agent.ID != "windsurf" {
+		t.Fatal("selection was not preserved")
+	}
+	m.cursor[agentsPane] = 8
+	press(m, "a")
+	if m.cursor[agentsPane] != 1 {
+		t.Fatal("selection was not clamped")
+	}
+	m.scanID = 1
+	replacement := agents.DetectWith("", "", nil)
+	replacement[0].Status = agents.StatusInstalled
+	m.Update(scanResult{id: 1, detected: replacement, dirty: map[string]bool{}})
+	if m.cursor[agentsPane] != 0 || m.selectedAgent().Agent.ID != "claude" {
+		t.Fatal("rescan did not clamp selection")
+	}
+}
+
+func TestShareUnimportedRequiresConfirmation(t *testing.T) {
+	home, project, storage := newTestPaths(t)
+	source := filepath.Join(home, ".claude/skills/guide.md")
+	writeSkill(t, source, "# Guide")
+	m := testModel(home, project, storage)
+	press(m, "s")
+	if m.dialog == nil || !m.dialog.confirm || !strings.Contains(m.dialog.title, "Import & share") {
+		t.Fatal("expected import and share confirmation")
+	}
+	press(m, "n")
+	if _, err := os.Lstat(storage.Path); !os.IsNotExist(err) {
+		t.Fatalf("cancel changed store: %v", err)
+	}
+}
+
+func TestShareDialogOptionsAndResults(t *testing.T) {
+	home, project, storage := newTestPaths(t)
+	source := filepath.Join(home, ".claude/skills/guide.md")
+	writeSkill(t, source, "# Guide")
+	m := testModel(home, project, storage)
+	m.detect = func(home, project string) []agents.DetectedAgent { return agents.DetectWith(home, project, nil) }
+	deliver(m, m.refresh()())
+	press(m, "s", "y")
+	if m.dialog == nil || !strings.Contains(m.dialog.detail, "Claude") || !strings.Contains(m.dialog.detail, "Shared path:") {
+		t.Fatalf("missing detected agents or shared path: %+v", m.dialog)
+	}
+	if !strings.Contains(m.dialog.options[0].label, "detected agents") {
+		t.Fatal("detected share is not first")
+	}
+	last := len(m.dialog.options)
+	press(m, fmt.Sprint(last))
+	if m.scope != agents.Project || m.dialog == nil || !strings.Contains(m.dialog.title, "project") {
+		t.Fatal("scope switch did not reopen dialog")
+	}
+	special(m, tea.KeyEsc)
+	m.update(operationResult{text: "Shared guide", resultsTitle: "guide", results: []store.LinkResult{{Agent: "claude", Status: "linked"}, {Agent: "codex", Error: "local copy"}}})
+	if !m.failed || m.dialog == nil || !strings.Contains(m.dialog.detail, "claude: [ok]") || !strings.Contains(m.dialog.detail, "codex: [error]") {
+		t.Fatal("partial results not reported")
+	}
+}
+
+func TestGuidedBatchShareConflictAndAllSupported(t *testing.T) {
+	t.Setenv("APPDATA", "")
+	home, project, storage := newTestPaths(t)
+	if _, err := storage.CreateSkill("guide", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(project, ".claude"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	cursorSkill := filepath.Join(project, ".cursor", "skills", "guide", "SKILL.md")
+	writeSkill(t, cursorSkill, "local cursor copy")
+
+	m := testModel(home, project, storage)
+	m.detect = func(home, project string) []agents.DetectedAgent { return agents.DetectWith(home, project, nil) }
+	deliver(m, m.refresh()())
+
+	press(m, "g", "S")
+	if m.dialog == nil || !strings.Contains(m.dialog.detail, "Local copies preserved (not overwritten): Cursor") {
+		t.Fatalf("missing local copy conflict preview: %+v", m.dialog)
+	}
+
+	press(m, "1")
+	if !m.failed || m.dialog == nil || !strings.Contains(m.dialog.title, "Share results") {
+		t.Fatalf("expected share results dialog on partial failure: failed=%v dialog=%+v", m.failed, m.dialog)
+	}
+	if !strings.Contains(m.dialog.detail, "claude: [ok] linked") || !strings.Contains(m.dialog.detail, "cursor: [error]") {
+		t.Fatalf("unexpected share results detail:\n%s", m.dialog.detail)
+	}
+	if _, err := os.Readlink(filepath.Join(project, ".claude", "skills", "guide")); err != nil {
+		t.Fatalf("claude link missing after detected share: %v", err)
+	}
+	if data, err := os.ReadFile(cursorSkill); err != nil || string(data) != "local cursor copy" {
+		t.Fatalf("cursor local copy changed: %q, %v", data, err)
+	}
+
+	special(m, tea.KeyEsc)
+	press(m, "S", "3")
+	if _, err := os.Readlink(filepath.Join(project, ".pi", "skills", "guide")); err != nil {
+		t.Fatalf("undetected pi link missing after share-all: %v", err)
+	}
+	if data, err := os.ReadFile(cursorSkill); err != nil || string(data) != "local cursor copy" {
+		t.Fatalf("cursor local copy changed after share-all: %q, %v", data, err)
+	}
+}
+
+func TestImportAndShareOnSourceAgentDoesNotUnshare(t *testing.T) {
+	home, project, storage := newTestPaths(t)
+	source := filepath.Join(home, ".claude", "skills", "guide.md")
+	writeSkill(t, source, "# Guide")
+	m := testModel(home, project, storage)
+
+	press(m, "2", "s", "y")
+	if m.selectedSkill() == nil || !m.selectedSkill().InStore {
+		t.Fatalf("skill was not imported: %+v", m.selectedSkill())
+	}
+	if target, err := os.Readlink(source); err != nil || target != filepath.Join(storage.Path, "guide", "SKILL.md") {
+		t.Fatalf("source symlink missing or unshared: target=%q, err=%v", target, err)
+	}
+}
+
+func TestUpdateFromSourceLocalOnly(t *testing.T) {
+	home, project, storage := newTestPaths(t)
+	if _, err := storage.CreateSkill("guide", ""); err != nil {
+		t.Fatal(err)
+	}
+	m := testModel(home, project, storage)
+	press(m, "U")
+	if m.dialog == nil || !strings.Contains(m.dialog.detail, "No Git source configured") {
+		t.Fatalf("expected local-only dialog, got %+v", m.dialog)
+	}
+}
+
+func TestUpdateFromSourceAllStatesAndInfoTab(t *testing.T) {
+	home, project, storage := newTestPaths(t)
+	upstreamDir := filepath.Join(t.TempDir(), "upstream")
+	gitUpstream := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", upstreamDir}, args...)...)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	if err := os.MkdirAll(upstreamDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	gitUpstream("init")
+	gitUpstream("config", "--local", "user.name", "test")
+	gitUpstream("config", "--local", "user.email", "test@local")
+	gitUpstream("config", "--local", "commit.gpgsign", "false")
+	writeSkill(t, filepath.Join(upstreamDir, "SKILL.md"), "base line\n")
+	gitUpstream("add", "SKILL.md")
+	gitUpstream("commit", "-m", "Base")
+	base := gitUpstream("rev-parse", "HEAD")
+
+	if _, err := storage.CreateSkill("alocal", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := storage.InstallFromGit(upstreamDir, "", "guide"); err != nil {
+		t.Fatal(err)
+	}
+	if err := storage.InstallFromGit(upstreamDir, base, "pinned"); err != nil {
+		t.Fatal(err)
+	}
+
+	m := testModel(home, project, storage)
+	m.Update(tea.WindowSizeMsg{Width: 110, Height: 30})
+
+	// 1. Local skill: [3 Info] tab shows local-only source, u opens "Save local version".
+	press(m, "[")
+	if !strings.Contains(m.View(), "Source: local only (no Git upstream)") {
+		t.Fatalf("missing local-only source in Info tab:\n%s", m.View())
+	}
+	writeSkill(t, filepath.Join(storage.Path, "alocal", "SKILL.md"), "edited local\n")
+	press(m, "r", "u")
+	if m.dialog == nil || m.dialog.title != "Save local version" {
+		t.Fatalf("expected Save local version dialog, got %+v", m.dialog)
+	}
+	special(m, tea.KeyEsc)
+
+	// 2. Trackable skill "guide": Info tab shows ref & U hint; U says already up to date.
+	press(m, "j")
+	if m.selectedSkill().Name != "guide" {
+		t.Fatalf("expected guide selected, got %+v", m.selectedSkill())
+	}
+	if !strings.Contains(m.View(), "Press U to update from source") {
+		t.Fatalf("missing trackable source in Info tab:\n%s", m.View())
+	}
+	press(m, "U")
+	if !strings.Contains(m.status, "already up to date") {
+		t.Fatalf("expected up-to-date status, got %q", m.status)
+	}
+
+	// 3. Pinned skill "pinned": Info tab shows pinned; U opens pinned dialog.
+	press(m, "j")
+	if m.selectedSkill().Name != "pinned" {
+		t.Fatalf("expected pinned selected, got %+v", m.selectedSkill())
+	}
+	if !strings.Contains(m.View(), "Pinned install (will not auto-update)") || !strings.Contains(m.View(), "· pinned)") {
+		t.Fatalf("missing pinned source in Info tab:\n%s", m.View())
+	}
+	press(m, "U")
+	if m.dialog == nil || !strings.Contains(m.dialog.detail, "Pinned to") {
+		t.Fatalf("expected pinned dialog, got %+v", m.dialog)
+	}
+	special(m, tea.KeyEsc)
+
+	// 4. Dirty guide: U asks to save local version first; y opens Save local version; Enter saves.
+	press(m, "k")
+	guideFile := filepath.Join(storage.Path, "guide", "SKILL.md")
+	writeSkill(t, guideFile, "local clean line\n")
+	press(m, "U")
+	if m.dialog == nil || !m.dialog.confirm || !strings.Contains(m.dialog.title, "Unsaved local changes") {
+		t.Fatalf("expected dirty confirm dialog, got %+v", m.dialog)
+	}
+	press(m, "y")
+	if m.dialog == nil || m.dialog.title != "Save local version" {
+		t.Fatalf("expected Save local version after confirm, got %+v", m.dialog)
+	}
+	special(m, tea.KeyEnter)
+
+	// 5. Non-conflicting upstream update: U updates cleanly and reports transition.
+	writeSkill(t, filepath.Join(upstreamDir, "upstream.txt"), "new upstream file\n")
+	gitUpstream("add", "upstream.txt")
+	gitUpstream("commit", "-m", "Add file")
+	press(m, "U")
+	if !strings.Contains(m.status, "Updated guide from source") || !strings.Contains(m.status, "→") {
+		t.Fatalf("expected updated status, got %q", m.status)
+	}
+	if _, err := os.Stat(filepath.Join(storage.Path, "guide", "upstream.txt")); err != nil {
+		t.Fatalf("upstream file not pulled: %v", err)
+	}
+
+	// 6. Conflicting upstream update: U shows conflict dialog and preserves local content.
+	writeSkill(t, guideFile, "local conflict\n")
+	press(m, "u")
+	special(m, tea.KeyEnter)
+	writeSkill(t, filepath.Join(upstreamDir, "SKILL.md"), "upstream conflict\n")
+	gitUpstream("commit", "-am", "Conflicting line")
+	press(m, "U")
+	if !m.failed || m.dialog == nil || !strings.Contains(m.dialog.title, "Upstream merge conflict") {
+		t.Fatalf("expected conflict dialog: failed=%v dialog=%+v status=%q", m.failed, m.dialog, m.status)
+	}
+	if data, err := os.ReadFile(guideFile); err != nil || string(data) != "local conflict\n" {
+		t.Fatalf("local content overwritten on conflict: %q, %v", data, err)
+	}
+}
+
+func TestUpdateFromSourceInfoTabWithLongPath(t *testing.T) {
+	home, project, storage := newTestPaths(t)
+	upstreamDir := filepath.Join(t.TempDir(), "long-upstream-skill-repo")
+	if err := os.MkdirAll(upstreamDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	gitUpstream := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", upstreamDir}, args...)...)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	gitUpstream("init")
+	gitUpstream("config", "--local", "user.name", "test")
+	gitUpstream("config", "--local", "user.email", "test@local")
+	gitUpstream("config", "--local", "commit.gpgsign", "false")
+	writeSkill(t, filepath.Join(upstreamDir, "SKILL.md"), "base\n")
+	gitUpstream("add", "SKILL.md")
+	gitUpstream("commit", "-m", "Base")
+
+	if err := storage.InstallFromGit(upstreamDir, "", "guide"); err != nil {
+		t.Fatal(err)
+	}
+	m := testModel(home, project, storage)
+	m.Update(tea.WindowSizeMsg{Width: 80, Height: 30})
+	press(m, "[")
+	view := m.View()
+	if !strings.Contains(view, "Press U to update from source") || !strings.Contains(view, "Source: Git") {
+		t.Fatalf("long path broke source hint in Info tab:\n%s", view)
+	}
+}
+
+func TestGuidedShareDialogScrollsDetailWithPinnedOptions(t *testing.T) {
+	t.Setenv("APPDATA", "")
+	home, project, storage := newTestPaths(t)
+	if _, err := storage.CreateSkill("guide", ""); err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{".claude", ".codex", ".cursor", ".windsurf", ".opencode"} {
+		if err := os.MkdirAll(filepath.Join(project, dir), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeSkill(t, filepath.Join(project, ".pi", "skills", "guide", "SKILL.md"), "local pi copy")
+
+	m := testModel(home, project, storage)
+	m.detect = func(home, project string) []agents.DetectedAgent { return agents.DetectWith(home, project, nil) }
+	deliver(m, m.refresh()())
+	m.Update(tea.WindowSizeMsg{Width: 76, Height: 15})
+
+	press(m, "g", "S")
+	initial := m.View()
+	if !strings.Contains(initial, "Claude Code") || !strings.Contains(initial, "Share with detected agents") || !strings.Contains(initial, "Switch scope") {
+		t.Fatalf("initial short-terminal guided dialog missing top detail or options:\n%s", initial)
+	}
+
+	for range 10 {
+		press(m, "J")
+	}
+	scrolled := m.View()
+	if !strings.Contains(scrolled, "Local copies preserved") || !strings.Contains(scrolled, "Share with detected agents") {
+		t.Fatalf("scrolled guided dialog missing conflict preview or pinned options:\n%s", scrolled)
+	}
+
+	special(m, tea.KeyPgUp)
+	special(m, tea.KeyPgUp)
+	backUp := m.View()
+	if !strings.Contains(backUp, "Claude Code") {
+		t.Fatalf("pgup did not scroll back to top detail:\n%s", backUp)
+	}
+}
+
+func TestActionsMenuAndEmptyOnboardingT5(t *testing.T) {
+	home, project, storage := newTestPaths(t)
+	m := New(home, project, storage)
+	m.loading = false
+	rows := strings.Join(m.skillRows(80, 10), "\n") + strings.Join(m.previewLines(), "\n")
+	for _, want := range []string{"Create a skill", "Install from Git", "Actions menu", "Detected CLI agents:"} {
+		if !strings.Contains(rows, want) {
+			t.Errorf("missing %q: %s", want, rows)
+		}
+	}
+	press(m, "m")
+	if m.dialog == nil || !strings.Contains(m.dialog.title, "Actions") {
+		t.Fatal("missing actions menu")
+	}
+}
+
+func TestActionsContextAndSymlinkWarningT5(t *testing.T) {
+	home, project, storage := newTestPaths(t)
+	m := New(home, project, storage)
+	m.loading = false
+	m.skills = []agents.Skill{{Name: "guide", StorePath: "guide"}}
+	m.matches = []int{0}
+	m.actionsDialog()
+	labels := func() string {
+		var a []string
+		for _, o := range m.dialog.options {
+			a = append(a, o.label)
+		}
+		return strings.Join(a, "\n")
+	}
+	for _, want := range []string{"Import into central store", "Import & share with agents (S)"} {
+		if !strings.Contains(labels(), want) {
+			t.Fatal(labels())
+		}
+	}
+	m.dialog = nil
+	m.skills = nil
+	m.matches = nil
+	m.actionsDialog()
+	for i, option := range m.dialog.options {
+		if strings.Contains(option.label, "Create new skill") {
+			m.dialog.selected = i
+			break
+		}
+	}
+	special(m, tea.KeyEnter)
+	if m.dialog == nil || !strings.Contains(m.dialog.title, "New skill") {
+		t.Fatalf("action did not open create dialog: %+v", m.dialog)
+	}
+	m.dialog = nil
+	m.skills = []agents.Skill{{Name: "guide", StorePath: "guide"}}
+	m.matches = []int{0}
+	m.skills[0].InStore = true
+	m.dirty = map[string]bool{"guide": true}
+	m.actionsDialog()
+	for _, want := range []string{"Save local version", "Share / unshare"} {
+		if !strings.Contains(labels(), want) {
+			t.Fatal(labels())
+		}
+	}
+	t.Cleanup(store.SetSymlinkProbe(func() error { return errors.New("enable symlinks") }))
+	m.shareDialog()
+	if !strings.Contains(m.dialog.detail, "Warning: enable symlinks") {
+		t.Fatal(m.dialog.detail)
+	}
+	m.skills[0].Installations = []agents.Installation{{AgentID: "claude", PointsToStore: true}}
+	m.tabs = 2
+	m.width = 120
+	m.height = 40
+	if !strings.Contains(strings.Join(m.previewLines(), "\n"), "Shared impact: edits apply to") {
+		t.Fatal(m.previewLines())
+	}
+}
+
+func TestMouseClickFocusesPanesSelectsRowsAndSelectsPreviewTab(t *testing.T) {
+	home, project, storage := newTestPaths(t)
+	writeSkill(t, filepath.Join(project, ".pi/skills/a/SKILL.md"), "a")
+	if _, err := storage.CreateSkill("b", "first"); err != nil {
+		t.Fatal(err)
+	}
+	writeSkill(t, filepath.Join(storage.Path, "b", "SKILL.md"), "second body\n")
+	if err := storage.UpdateSkill("b", "second version"); err != nil {
+		t.Fatal(err)
+	}
+	m := testModel(home, project, storage)
+	m.detect = func(string, string) []agents.DetectedAgent { return agents.DetectWith("", "", nil) }
+	m.detected = m.detect(home, project)
+	m.width, m.height = 100, 40
+	l := m.layout()
+	click := func(x, y int) {
+		deliver(m, tea.MouseMsg{X: x, Y: y, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+	}
+	click(1, 3)
+	if m.focus != skillsPane || m.cursor[skillsPane] != 1 || len(m.versions) < 2 {
+		t.Fatalf("skills: focus=%v cursor=%v versions=%d", m.focus, m.cursor, len(m.versions))
+	}
+	click(1, l.skills+3)
+	if m.focus != agentsPane || m.cursor[agentsPane] != 1 {
+		t.Fatalf("agents: focus=%v cursor=%v", m.focus, m.cursor)
+	}
+	click(1, l.skills+l.agents+3)
+	if m.focus != versionsPane || m.cursor[versionsPane] != 1 || m.tabs != 1 || strings.TrimSpace(m.diff) == "" {
+		t.Fatalf("versions: focus=%v cursor=%v tab=%d diff=%q", m.focus, m.cursor, m.tabs, m.diff)
+	}
+	_, spans := previewHeader(l.right-4, m.tabs)
+	click(l.left+2+spans[1][0], 1)
+	if m.focus != previewPane || m.tabs != 1 {
+		t.Fatalf("clicking active tab switched tabs: focus=%v tab=%d", m.focus, m.tabs)
+	}
+	click(l.left+2+spans[2][0], 1)
+	if m.tabs != 2 {
+		t.Fatalf("clicking Info tab: got tab=%d", m.tabs)
+	}
+	_, spans = previewHeader(l.right-4, m.tabs)
+	click(l.left+2+spans[0][0], 1)
+	if m.tabs != 0 {
+		t.Fatalf("clicking Content tab: got tab=%d", m.tabs)
+	}
+	click(l.left+2, 1)
+	if m.tabs != 0 {
+		t.Fatalf("clicking prefix changed tab: got tab=%d", m.tabs)
+	}
+	m.width = 50
+	nl := m.layout()
+	title, compactSpans := previewHeader(nl.right-4, m.tabs)
+	if !strings.Contains(title, "[1] 2 3") {
+		t.Fatalf("expected compact preview header, got %q", title)
+	}
+	click(nl.left+2+compactSpans[2][0], 1)
+	if m.tabs != 2 {
+		t.Fatalf("clicking compact tab 3: got tab=%d", m.tabs)
+	}
+	m.dialog = &dialog{title: "open"}
+	tab := m.tabs
+	_, spans = previewHeader(nl.right-4, m.tabs)
+	click(nl.left+2+spans[0][0], 1)
+	if m.tabs != tab {
+		t.Fatal("dialog click changed tab")
+	}
+}
+
+func TestBulkSourceUpdateOnlyTargetsCheckedAvailableSkills(t *testing.T) {
+	if testing.Short() {
+		t.Skip("uses local Git repositories")
+	}
+	home, project, storage := newTestPaths(t)
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	initRepo := func(name, content string) string {
+		repo := filepath.Join(t.TempDir(), name)
+		if err := os.MkdirAll(repo, 0700); err != nil {
+			t.Fatal(err)
+		}
+		git := func(args ...string) {
+			cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("git %v: %s: %v", args, out, err)
+			}
+		}
+		git("init")
+		git("config", "user.name", "test")
+		git("config", "user.email", "test@local")
+		writeSkill(t, filepath.Join(repo, "SKILL.md"), content)
+		git("add", "SKILL.md")
+		git("commit", "-m", "base")
+		return repo
+	}
+	u1 := initRepo("u1", "one base\n")
+	u2 := initRepo("u2", "two base\n")
+	if err := storage.InstallFromGit(u1, "", "one"); err != nil {
+		t.Fatal(err)
+	}
+	if err := storage.InstallFromGit(u2, "", "two"); err != nil {
+		t.Fatal(err)
+	}
+	writeSkill(t, filepath.Join(u1, "SKILL.md"), "one remote\n")
+	if out, err := exec.Command("git", "-C", u1, "commit", "-am", "remote 1").CombinedOutput(); err != nil {
+		t.Fatalf("commit u1: %s: %v", out, err)
+	}
+	m := testModel(home, project, storage)
+	press(m, "C")
+	if m.dialog == nil || m.dialog.title != "Source updates" || len(m.dialog.options) == 0 || m.dialog.options[0].label != "Update available skills (1)" {
+		t.Fatalf("unexpected dialog: %+v", m.dialog)
+	}
+	if m.updates["one"].State != store.CheckUpdateAvailable || m.updates["two"].State != store.CheckUpToDate {
+		t.Fatalf("unexpected check states: %+v", m.updates)
+	}
+	writeSkill(t, filepath.Join(u2, "SKILL.md"), "two remote\n")
+	if out, err := exec.Command("git", "-C", u2, "commit", "-am", "remote 2").CombinedOutput(); err != nil {
+		t.Fatalf("commit u2: %s: %v", out, err)
+	}
+	press(m, "1")
+	if m.dialog == nil || m.dialog.title != "Update results" {
+		t.Fatalf("expected Update results dialog: %+v", m.dialog)
+	}
+	if strings.Contains(m.dialog.detail, "two:") {
+		t.Fatalf("uncounted skill was targeted: %s", m.dialog.detail)
+	}
+	oneData, err := os.ReadFile(filepath.Join(storage.Path, "one", "SKILL.md"))
+	if err != nil || string(oneData) != "one remote\n" {
+		t.Fatalf("one content = %q err=%v", oneData, err)
+	}
+	twoData, err := os.ReadFile(filepath.Join(storage.Path, "two", "SKILL.md"))
+	if err != nil || string(twoData) != "two base\n" {
+		t.Fatalf("two should stay untouched, got %q err=%v", twoData, err)
+	}
+}
+func TestDoctorDialogShowsIncompleteRegistryGuidance(t *testing.T) {
+	home, project, storage := newTestPaths(t)
+	missing := filepath.Join(project, "missing")
+	data, err := json.Marshal(map[string]interface{}{"incomplete": true, missing: "guide"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeSkill(t, filepath.Join(storage.Path, ".lazyskill-links.json"), string(data))
+	m := testModel(home, project, storage)
+	press(m, "D")
+	if m.dialog == nil || !strings.Contains(m.dialog.detail, "Registry verification guide") || !strings.Contains(m.dialog.detail, "[missing]") {
+		t.Fatalf("dialog: %+v", m.dialog)
 	}
 }

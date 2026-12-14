@@ -11,3 +11,6 @@ func scopedSymlink(root *os.Root, target, path string) error {
 func scopedRemoveLink(root *os.Root, path string) error {
 	return root.Remove(path)
 }
+
+func IsSymlinkPrivilegeError(err error) bool { return false }
+func probeSymlinkSupport() error             { return nil }

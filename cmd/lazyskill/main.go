@@ -41,17 +41,20 @@ func run(args []string, stdout, stderr io.Writer) error {
 	projectDir := flags.String("dir", ".", "project directory to scan")
 	storeDir := flags.String("store", "", "Git store directory (default ~/.local/share/lazyskill/store)")
 	opts := commandOptions{}
+	flags.BoolVar(&opts.includeUndetected, "include-undetected", false, "include undetected supported agents when using --agent all")
 	flags.BoolVar(&opts.json, "json", false, "emit structured JSON")
 	flags.StringVar(&opts.name, "name", "", "store key for import/install")
 	flags.StringVar(&opts.ref, "ref", "", "Git branch, tag or commit to install")
 	flags.StringVar(&opts.description, "description", "", "description for create")
-	flags.StringVar(&opts.message, "message", "", "snapshot commit message")
+	flags.StringVar(&opts.message, "message", "", "commit message when saving a local version")
 	flags.StringVar(&opts.agent, "agent", "", "target agent ID or all")
 	flags.StringVar(&opts.scope, "scope", agents.Global, "sharing scope (global or project)")
 	flags.BoolVar(&opts.keepCopy, "keep-copy", false, "do not replace the imported source with a link")
 	flags.BoolVar(&opts.fix, "fix", false, "remove broken links into the store")
 	flags.BoolVar(&opts.force, "force", false, "rename or delete despite warnings about potentially dangling links")
-	flags.BoolVar(&opts.upstream, "upstream", false, "merge changes from the installed Git upstream")
+	flags.BoolVar(&opts.upstream, "upstream", false, "update from the installed Git source instead of saving a local version")
+	flags.BoolVar(&opts.check, "check", false, "check Git sources for available updates without modifying the store")
+	flags.BoolVar(&opts.all, "all", false, "apply update or --check to all stored skills")
 	ordered := interspersed(flags, args)
 	flags.Usage = func() {
 		if end := len(ordered) - 1; end >= 0 {
@@ -66,17 +69,28 @@ func run(args []string, stdout, stderr io.Writer) error {
 			}
 		}
 		fmt.Fprintln(flags.Output(), "Usage: lazyskill [flags] [command [arguments]]")
-		fmt.Fprintln(flags.Output(), "Commands: list, show, import, install, create, edit, rename, delete, duplicate, share, unshare, update, history, diff, checkout, restore, doctor, version")
+		fmt.Fprintln(flags.Output(), "Commands: agents, list, show, import, install, create, edit, rename, delete, duplicate, share, unshare, update, history, diff, checkout, restore, doctor, version")
 		flags.PrintDefaults()
 	}
 	if err := flags.Parse(ordered); err != nil {
 		return flagResult(err)
 	}
+	flags.Visit(func(f *flag.Flag) {
+		if f.Name == "message" {
+			opts.messageSet = true
+		}
+	})
 	command := ""
 	var parameters []string
 	if flags.NArg() > 0 {
 		command = flags.Arg(0)
 		parameters = flags.Args()[1:]
+	}
+	if opts.includeUndetected && command != "share" && command != "unshare" {
+		return usageError{errors.New("--include-undetected is only supported by share and unshare")}
+	}
+	if (opts.check || opts.all) && command != "update" {
+		return usageError{errors.New("--check and --all are only supported by update")}
 	}
 	if command == "version" {
 		if len(parameters) != 0 {

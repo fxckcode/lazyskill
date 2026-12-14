@@ -6,9 +6,86 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 
 	"github.com/fxckcode/lazyskill/internal/agents"
 )
+
+var symlinkProbe = probeSymlinkSupport
+
+func CheckSymlinkSupport() error { return symlinkProbe() }
+func SetSymlinkProbe(fn func() error) func() {
+	old := symlinkProbe
+	symlinkProbe = fn
+	return func() { symlinkProbe = old }
+}
+func ExplainSymlinkError(err error) string {
+	if err == nil {
+		return ""
+	}
+	if IsSymlinkPrivilegeError(err) {
+		return "Windows blocked symlink creation (missing privilege). Enable Developer Mode in Windows Settings -> System -> For developers (or run as Administrator), then retry."
+	}
+	return err.Error()
+}
+
+type RegistryEntryCheck struct {
+	Path   string `json:"path"`
+	Key    string `json:"key"`
+	Status string `json:"status"`
+	Detail string `json:"detail,omitempty"`
+}
+type RegistryReport struct {
+	Incomplete bool                 `json:"incomplete"`
+	Entries    []RegistryEntryCheck `json:"entries"`
+	Guidance   []string             `json:"guidance,omitempty"`
+}
+
+// InspectRegistry verifies recorded paths without modifying the store.
+func (s *Store) InspectRegistry() (RegistryReport, error) {
+	registry, err := s.readLinks()
+	if err != nil {
+		return RegistryReport{}, err
+	}
+	report := RegistryReport{Incomplete: registry.incomplete, Entries: []RegistryEntryCheck{}}
+	root, err := resolvedAbs(s.Path)
+	if err != nil {
+		root = s.Path
+	}
+	paths := make([]string, 0, len(registry.links))
+	for path := range registry.links {
+		paths = append(paths, path)
+	}
+	sort.Strings(paths)
+	for _, path := range paths {
+		entry := RegistryEntryCheck{Path: path, Key: registry.links[path]}
+		_, err := os.Lstat(path)
+		switch {
+		case os.IsNotExist(err):
+			entry.Status, entry.Detail = "missing", "Link path does not exist"
+		case err != nil:
+			entry.Status, entry.Detail = "unreadable", err.Error()
+		default:
+			target, err := filepath.EvalSymlinks(path)
+			if err != nil {
+				entry.Status, entry.Detail = "unreadable", err.Error()
+			} else if agents.StoreKeyForTarget(root, target) == entry.Key {
+				entry.Status = "valid"
+			} else {
+				entry.Status = "wrong_target"
+			}
+		}
+		report.Entries = append(report.Entries, entry)
+	}
+	if report.Incomplete {
+		report.Guidance = []string{
+			"1. Close lazyskill and verify managed links across all projects and global agent directories.",
+			"2. Update .lazyskill-links.json and .lazyskill-links.json.lkg with all verified absolute link paths and store keys; only then clear the incomplete flag in both files.",
+			"3. Alternatively, use --force on rename or delete only if you accept that unrecorded links may become dangling.",
+		}
+	}
+	return report, nil
+}
 
 type DoctorIssue struct {
 	Kind   string `json:"kind"`
@@ -42,6 +119,9 @@ func (s *Store) Doctor(home, project string) ([]DoctorIssue, error) {
 
 func (s *Store) DoctorContext(ctx context.Context, home, project string) ([]DoctorIssue, error) {
 	issues := s.MetadataIssues()
+	if err := CheckSymlinkSupport(); err != nil {
+		issues = append(issues, DoctorIssue{Kind: "symlink", Path: s.Path, Detail: ExplainSymlinkError(err)})
+	}
 	ready, err := s.initialized()
 	if err != nil {
 		return nil, err

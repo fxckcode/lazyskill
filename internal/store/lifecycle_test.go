@@ -40,6 +40,100 @@ func TestReadOnlyOperationsDoNotInitializeStore(t *testing.T) {
 	}
 }
 
+func TestBulkUpstreamOperationsOnMissingStore(t *testing.T) {
+	s := New(filepath.Join(t.TempDir(), "missing"))
+	checks, err := s.CheckAllUpstreams()
+	if err != nil || len(checks) != 0 {
+		t.Fatalf("checks = %v, %v", checks, err)
+	}
+	updates, err := s.UpdateAllFromUpstream()
+	if err != nil || len(updates) != 0 {
+		t.Fatalf("updates = %v, %v", updates, err)
+	}
+	if _, err := os.Stat(s.Path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("store created: %v", err)
+	}
+	writeFile(t, filepath.Join(s.Path, "local", "SKILL.md"), "local")
+	result, err := s.CheckUpstream("local")
+	if err != nil || result.State != CheckNoSource {
+		t.Fatalf("unmanaged check: %+v, %v", result, err)
+	}
+	if _, err := os.Stat(filepath.Join(s.Path, ".git")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unmanaged store initialized: %v", err)
+	}
+}
+
+func TestBulkUpstreamChecksAndUpdates(t *testing.T) {
+	if testing.Short() {
+		t.Skip("uses local Git repositories")
+	}
+	root := t.TempDir()
+	t.Setenv("HOME", root)
+	t.Setenv("USERPROFILE", root)
+	upstream := New(filepath.Join(root, "u"))
+	if err := upstream.EnsureInit(); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(upstream.Path, "SKILL.md"), "base\n")
+	gitRun(t, upstream, "add", "SKILL.md")
+	gitRun(t, upstream, "commit", "-m", "base")
+	base := gitRun(t, upstream, "rev-parse", "HEAD")
+	s := New(filepath.Join(root, "s"))
+	if _, err := s.CreateSkill("local", ""); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"update", "dirty", "conflict", "current"} {
+		if err := s.InstallFromGit(upstream.Path, "", name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.InstallFromGit(upstream.Path, base, "pinned"); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(s.Path, "conflict", "SKILL.md"), "local\n")
+	if err := s.UpdateSkill("conflict", "local"); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(upstream.Path, "SKILL.md"), "remote\n")
+	gitRun(t, upstream, "commit", "-am", "remote")
+	if _, err := s.UpdateFromUpstreamResult("current"); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(s.Path, "dirty", "SKILL.md"), "dirty\n")
+	checks, err := s.CheckAllUpstreams()
+	if err != nil {
+		t.Fatal(err)
+	}
+	states := map[string]UpstreamCheckResult{}
+	for _, check := range checks {
+		states[check.Key] = check
+	}
+	for key, want := range map[string]UpstreamCheckState{"local": CheckNoSource, "pinned": CheckPinned, "current": CheckUpToDate, "update": CheckUpdateAvailable, "dirty": CheckUpdateAvailable, "conflict": CheckUpdateAvailable} {
+		if states[key].State != want {
+			t.Errorf("%s: got %+v want %s", key, states[key], want)
+		}
+	}
+	if !states["dirty"].Dirty {
+		t.Error("dirty state not reported")
+	}
+	results, err := s.UpdateAllFromUpstream()
+	if !errors.Is(err, ErrSkillDirty) || !errors.Is(err, ErrUpstreamConflict) {
+		t.Fatalf("joined errors: %v", err)
+	}
+	outcomes := map[string]UpstreamBatchOutcome{}
+	for _, result := range results {
+		outcomes[result.Key] = result.Outcome
+	}
+	for key, want := range map[string]UpstreamBatchOutcome{"local": BatchNoSource, "pinned": BatchPinned, "current": BatchUpToDate, "update": BatchUpdated, "dirty": BatchDirty, "conflict": BatchConflict} {
+		if outcomes[key] != want {
+			t.Errorf("%s: got %s want %s", key, outcomes[key], want)
+		}
+	}
+	assertContent(t, filepath.Join(s.Path, "update", "SKILL.md"), "remote\n")
+	assertContent(t, filepath.Join(s.Path, "dirty", "SKILL.md"), "dirty\n")
+	assertContent(t, filepath.Join(s.Path, "conflict", "SKILL.md"), "local\n")
+}
+
 func TestImportRollsBackWhenIndexIsLocked(t *testing.T) {
 	s := New(filepath.Join(t.TempDir(), "store"))
 	if err := s.EnsureInit(); err != nil {
@@ -505,5 +599,108 @@ func TestInstallPinAndConflictSafeUpstreamUpdates(t *testing.T) {
 	assertContent(t, filepath.Join(guide, "SKILL.md"), "local conflict\n")
 	if got := gitRun(t, storage, "rev-parse", "HEAD"); got != head {
 		t.Fatalf("conflicting update changed the store: %s", got)
+	}
+}
+
+func TestUpstreamStatusAndMissingSource(t *testing.T) {
+	s := New(filepath.Join(t.TempDir(), "store"))
+	writeFile(t, filepath.Join(s.Path, "guide", "SKILL.md"), "# Guide")
+	status, err := s.UpstreamStatus("guide")
+	if err != nil || status.HasSource || status.Dirty {
+		t.Fatalf("status = %+v, %v", status, err)
+	}
+	if _, err := os.Stat(filepath.Join(s.Path, ".git")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("read initialized store: %v", err)
+	}
+	_, err = s.UpdateFromUpstreamResult("guide")
+	if !errors.Is(err, ErrNoUpstream) {
+		t.Fatalf("missing source error = %v", err)
+	}
+}
+
+func TestUpdateFromUpstreamResultAllStates(t *testing.T) {
+	root := t.TempDir()
+	upstream := New(filepath.Join(root, "upstream"))
+	if err := upstream.EnsureInit(); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(upstream.Path, "SKILL.md"), "initial\n")
+	gitRun(t, upstream, "add", "--", "SKILL.md")
+	gitRun(t, upstream, "commit", "-m", "Base")
+	base := gitRun(t, upstream, "rev-parse", "HEAD")
+
+	storage := New(filepath.Join(root, "store"))
+	if _, err := storage.CreateSkill("local", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := storage.UpdateFromUpstreamResult("local"); !errors.Is(err, ErrNoUpstream) {
+		t.Fatalf("local skill update error = %v, want ErrNoUpstream", err)
+	}
+
+	if err := storage.InstallFromGit(upstream.Path, "", "guide"); err != nil {
+		t.Fatal(err)
+	}
+	if err := storage.InstallFromGit(upstream.Path, base, "pinned"); err != nil {
+		t.Fatal(err)
+	}
+
+	status, err := storage.UpstreamStatus("guide")
+	if err != nil || !status.HasSource || status.Dirty || status.Pinned {
+		t.Fatalf("trackable clean status = %+v, %v", status, err)
+	}
+	upToDate, err := storage.UpdateFromUpstreamResult("guide")
+	if err != nil || upToDate.Outcome != UpstreamUpToDate || upToDate.Commit != base {
+		t.Fatalf("up_to_date result = %+v, %v", upToDate, err)
+	}
+
+	pinnedStatus, err := storage.UpstreamStatus("pinned")
+	if err != nil || !pinnedStatus.HasSource || !pinnedStatus.Pinned {
+		t.Fatalf("pinned status = %+v, %v", pinnedStatus, err)
+	}
+	pinnedRes, err := storage.UpdateFromUpstreamResult("pinned")
+	if err != nil || pinnedRes.Outcome != UpstreamPinned || pinnedRes.Commit != base {
+		t.Fatalf("pinned result = %+v, %v", pinnedRes, err)
+	}
+
+	guideFile := filepath.Join(storage.Path, "guide", "SKILL.md")
+	writeFile(t, guideFile, "unsaved edit\n")
+	dirtyStatus, err := storage.UpstreamStatus("guide")
+	if err != nil || !dirtyStatus.Dirty {
+		t.Fatalf("dirty status = %+v, %v", dirtyStatus, err)
+	}
+	if _, err := storage.UpdateFromUpstreamResult("guide"); !errors.Is(err, ErrSkillDirty) {
+		t.Fatalf("dirty update error = %v, want ErrSkillDirty", err)
+	}
+
+	writeFile(t, guideFile, "initial\n")
+	writeFile(t, filepath.Join(storage.Path, "guide", "local.txt"), "local addition\n")
+	if err := storage.UpdateSkill("guide", "Save local addition"); err != nil {
+		t.Fatal(err)
+	}
+
+	writeFile(t, filepath.Join(upstream.Path, "SKILL.md"), "upstream updated\n")
+	gitRun(t, upstream, "commit", "-am", "Upstream change")
+	updatedHead := gitRun(t, upstream, "rev-parse", "HEAD")
+
+	updatedRes, err := storage.UpdateFromUpstreamResult("guide")
+	if err != nil || updatedRes.Outcome != UpstreamUpdated || updatedRes.PreviousCommit != base || updatedRes.Commit != updatedHead {
+		t.Fatalf("updated result = %+v, %v", updatedRes, err)
+	}
+	assertContent(t, guideFile, "upstream updated\n")
+
+	writeFile(t, guideFile, "local conflicting line\n")
+	if err := storage.UpdateSkill("guide", "Local conflicting change"); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(upstream.Path, "SKILL.md"), "upstream conflicting line\n")
+	gitRun(t, upstream, "commit", "-am", "Upstream conflict")
+	storeHead := gitRun(t, storage, "rev-parse", "HEAD")
+
+	if _, err := storage.UpdateFromUpstreamResult("guide"); !errors.Is(err, ErrUpstreamConflict) {
+		t.Fatalf("conflict error = %v, want ErrUpstreamConflict", err)
+	}
+	assertContent(t, guideFile, "local conflicting line\n")
+	if got := gitRun(t, storage, "rev-parse", "HEAD"); got != storeHead {
+		t.Fatalf("conflicting update modified store HEAD: %s vs %s", got, storeHead)
 	}
 }

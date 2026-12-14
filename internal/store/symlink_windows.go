@@ -1,6 +1,7 @@
 package store
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -8,7 +9,15 @@ import (
 )
 
 func scopedSymlink(root *os.Root, target, path string) error {
-	return withPinnedParent(root, path, func(path string) error { return os.Symlink(target, path) })
+	return withPinnedParent(root, path, func(full string) error {
+		err := os.Symlink(target, full)
+		if err != nil && !errors.Is(err, os.ErrExist) {
+			if _, statErr := os.Lstat(full); statErr == nil {
+				return &os.LinkError{Op: "symlink", Old: target, New: full, Err: os.ErrExist}
+			}
+		}
+		return err
+	})
 }
 
 func scopedRemoveLink(root *os.Root, path string) error {
@@ -69,4 +78,21 @@ func withPinnedParent(root *os.Root, path string, run func(string) error) error 
 		return fmt.Errorf("scoped symlink parent changed: %s", full)
 	}
 	return run(full)
+}
+
+const errPrivilegeNotHeld syscall.Errno = 1314
+
+func IsSymlinkPrivilegeError(err error) bool { return errors.Is(err, errPrivilegeNotHeld) }
+
+func probeSymlinkSupport() error {
+	tmp, err := os.MkdirTemp("", "lazyskill-symlink-probe-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(tmp)
+	target := filepath.Join(tmp, "target")
+	if err := os.WriteFile(target, []byte("probe"), 0600); err != nil {
+		return err
+	}
+	return os.Symlink(target, filepath.Join(tmp, "link"))
 }

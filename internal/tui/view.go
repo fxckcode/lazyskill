@@ -9,6 +9,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 
 	"github.com/fxckcode/lazyskill/internal/agents"
+	"github.com/fxckcode/lazyskill/internal/store"
 )
 
 var (
@@ -21,21 +22,26 @@ var (
 )
 
 var helpText = strings.Join([]string{
+	"m                     Open contextual actions menu",
 	"1 / 2 / 3 / 4         Focus Skills, Agents, Versions, Preview",
 	"Tab / Shift+Tab       Cycle focus forward / back",
+	"Click                 Focus pane, select row, or select Preview tab",
 	"j / k, ↑ / ↓          Select next / previous row",
 	"/                     Filter skills by name or description",
 	"Enter / Esc           Leave filter; Esc again clears it",
 	"g                     Switch between global and project",
-	"Space / s             Share or unshare the selected agent",
-	"S                     Batch share or unshare in active scope",
+	"a                     Toggle all supported agents",
+	"Space / s             Toggle agent sharing or open guided sharing",
+	"S                     Open guided share or unshare menu",
 	"i                     Import and link the selected skill",
-	"I / U                 Install from Git / update from upstream",
+	"I                     Install skill from Git source",
+	"U                     Update from Git source (upstream)",
+	"C                     Check all Git sources for updates",
 	"n / R / x             Create / rename / delete a stored skill",
 	"y / z                 Duplicate / restore a deleted skill",
 	"e                     Edit the skill in your editor",
 	"D                     Doctor and repair broken store links",
-	"u                     Save changes as a Git version",
+	"u                     Save local version (Git snapshot)",
 	"Enter / c             Restore the selected version",
 	"v                     Pin or clear a comparison version",
 	"[ / ]                 Switch Content, Diff, and Info tabs",
@@ -46,7 +52,7 @@ var helpText = strings.Join([]string{
 	"?                     Toggle help (Esc closes it)",
 	"q / Ctrl+C            Quit",
 	"",
-	"Badges: G global · P project · S store · L linked · * dirty",
+	"Badges: G global · P project · S store · L linked · * dirty · ↑ update available",
 }, "\n")
 
 type layout struct {
@@ -76,16 +82,45 @@ func (m *Model) View() string {
 	if m.dialog != nil {
 		d := m.dialog
 		width := min(m.width-4, 76)
-		lines := wrap(d.detail, width-4)
-		if d.submit != nil && !d.confirm {
-			lines = append(lines, clip("> "+inline(d.text)+"▏", width-4), "", "Enter confirm · Esc cancel · Ctrl+U clear")
+		maxRows := max(1, m.height-5)
+		var lines []string
+		if len(d.options) > 0 {
+			detailLines := wrap(d.detail, width-4)
+			optLines := make([]string, 0, len(d.options)+3)
+			optLines = append(optLines, "")
+			optionStart, optionEnd := 0, len(d.options)
+			if len(d.options)+4 > maxRows {
+				optionStart, optionEnd = window(d.selected, len(d.options), max(1, maxRows-4))
+			}
+			for i := optionStart; i < optionEnd; i++ {
+				o := d.options[i]
+				row := fmt.Sprintf("  %d. %s", i+1, o.label)
+				if i == d.selected {
+					row = selection.Render(fmt.Sprintf("› %d. %s", i+1, o.label))
+				}
+				optLines = append(optLines, clip(row, width-4))
+			}
+			optLines = append(optLines, "", clip("j/k move · J/K scroll · Enter select · 1-9 pick · Esc cancel", width-4))
+			if len(detailLines)+len(optLines) > maxRows {
+				detailRows := max(1, maxRows-len(optLines))
+				start := max(0, min(d.offset, max(0, len(detailLines)-detailRows)))
+				lines = append(append([]string{}, detailLines[start:min(len(detailLines), start+detailRows)]...), optLines...)
+			} else {
+				lines = append(detailLines, optLines...)
+			}
+		} else {
+			lines = wrap(d.detail, width-4)
+			if d.submit != nil && !d.confirm {
+				lines = append(lines, clip("> "+inline(d.text)+"▏", width-4), "", "Enter confirm · Esc cancel · Ctrl+U clear")
+			}
+			if d.submit == nil {
+				lines = append(lines, "", "j/k or Page Up/Down · Esc close")
+			}
+			start := min(d.offset, max(0, len(lines)-min(len(lines), maxRows)))
+			lines = lines[start:]
 		}
-		if d.submit == nil {
-			lines = append(lines, "", "j/k or Page Up/Down · Esc close")
-		}
-		rows := min(len(lines), m.height-5)
-		start := min(d.offset, max(0, len(lines)-rows))
-		overlay := box(inline(d.title), lines[start:], width, rows+3, true)
+		rows := min(len(lines), maxRows)
+		overlay := box(inline(d.title), lines, width, rows+3, true)
 		return lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center, overlay)
 	}
 
@@ -99,6 +134,17 @@ func (m *Model) View() string {
 	}
 	skills := box(skillTitle, m.skillRows(l.left-4, l.skills-3), l.left, l.skills, m.focus == skillsPane)
 	agentTitle := "[2] Agents (" + m.scope + ")"
+	var extra string
+	if m.showAllAgents {
+		extra = " · all"
+	} else if detected := m.detectedCount(); detected == 0 {
+		extra = fmt.Sprintf(" · 0/%d (all)", len(agents.Supported))
+	} else {
+		extra = fmt.Sprintf(" · %d/%d · a:all", detected, len(agents.Supported))
+	}
+	if ansi.StringWidth(agentTitle+extra) <= l.left-4 {
+		agentTitle += extra
+	}
 	if ansi.StringWidth(agentTitle) > l.left-4 {
 		agentTitle = "[2] Agents " + strings.ToUpper(m.scope[:1])
 	}
@@ -107,12 +153,11 @@ func (m *Model) View() string {
 	versions := box("[3] Versions", m.versionRows(l.left-4, versionHeight-3), l.left, versionHeight, m.focus == versionsPane)
 	left := lipgloss.JoinVertical(lipgloss.Left, skills, sharing, versions)
 
-	active := []string{"[1 Content]", "[2 Diff]", "[3 Info]"}[m.tabs]
-	title := "[4] Preview · " + active
+	title, _ := previewHeader(l.right-4, m.tabs)
 	lines := m.previewLines()
 	offset := min(m.previewOffset, max(0, len(lines)-m.previewRows()))
 	right := box(title, lines[offset:], l.right, l.body, m.focus == previewPane)
-	hints := "lazyskill · ? help · ! error · Tab focus · [/] tabs · i import · n new · S share · q quit"
+	hints := "lazyskill · m actions · ? help · a agents · s/S share · u save · U update · C check · q quit"
 	status := m.status
 	if status == "" {
 		status = "Ready · " + m.project
@@ -132,6 +177,37 @@ func (m *Model) View() string {
 	}
 	footer := faint.Render(clip(hints, m.width)) + "\n" + statusStyle.Render(clip(inline(status), m.width))
 	return lipgloss.JoinHorizontal(lipgloss.Top, left, right) + "\n" + footer
+}
+
+func previewHeader(inner, active int) (string, [3][2]int) {
+	prefix := "[4] Preview · "
+	labels := [3]string{"1 Content", "2 Diff", "3 Info"}
+	if inner < 39 {
+		prefix = "Preview · "
+		labels = [3]string{"1", "2", "3"}
+	}
+	if inner < 17 {
+		prefix = ""
+	}
+	var b strings.Builder
+	b.WriteString(prefix)
+	pos := ansi.StringWidth(prefix)
+	var spans [3][2]int
+	for i, label := range labels {
+		if i > 0 {
+			b.WriteByte(' ')
+			pos++
+		}
+		part := label
+		if i == active {
+			part = "[" + label + "]"
+		}
+		w := ansi.StringWidth(part)
+		spans[i] = [2]int{pos, pos + w}
+		b.WriteString(part)
+		pos += w
+	}
+	return b.String(), spans
 }
 
 func box(title string, lines []string, width, height int, active bool) string {
@@ -156,7 +232,17 @@ func (m *Model) skillRows(width, height int) []string {
 		} else if m.query != "" {
 			hint = "No matching skills"
 		}
-		return []string{faint.Render(clip(hint, width))}
+		rows := []string{faint.Render(clip(hint, width))}
+		if !m.loading && m.query != "" && height > 1 {
+			rows = append(rows, faint.Render(clip("Esc to clear filter", width)))
+		} else if !m.loading && m.query == "" && len(m.skills) == 0 {
+			for _, line := range []string{"n  Create a skill", "I  Install from Git", "m  Actions menu"} {
+				if len(rows) < height {
+					rows = append(rows, faint.Render(clip(line, width)))
+				}
+			}
+		}
+		return rows
 	}
 	rows := make([]string, 0, height)
 	cursor := m.cursor[skillsPane]
@@ -168,7 +254,11 @@ func (m *Model) skillRows(width, height int) []string {
 		if m.dirty[skill.StorePath] {
 			dirty = "*"
 		}
-		rows = append(rows, listRow(skill.Name, fmt.Sprintf(" [%s%s] %dL", badges, dirty, linked), width, i == cursor))
+		update := ""
+		if m.updates[storeKey(&skill)].State == store.CheckUpdateAvailable {
+			update = "↑"
+		}
+		rows = append(rows, listRow(skill.Name, fmt.Sprintf(" [%s%s%s] %dL", badges, dirty, update, linked), width, i == cursor))
 	}
 	return rows
 }
@@ -199,11 +289,12 @@ func skillBadges(skill agents.Skill) (string, int) {
 func (m *Model) agentRows(width, height int) []string {
 	rows := make([]string, 0, height)
 	cursor, skill := m.cursor[agentsPane], m.selectedSkill()
-	start, end := window(cursor, len(agents.Supported), height)
+	visible := m.visibleAgents()
+	start, end := window(cursor, len(visible), height)
 	for i := start; i < end; i++ {
-		agent := agents.Supported[i]
+		agent := visible[i]
 		status := " [--]"
-		if installation := installationFor(skill, agent.ID, m.scope); installation != nil {
+		if installation := installationFor(skill, agent.Agent.ID, m.scope); installation != nil {
 			status = " [local]"
 			if installation.PointsToStore {
 				status = " [linked]"
@@ -212,7 +303,17 @@ func (m *Model) agentRows(width, height int) []string {
 				status = " [broken]"
 			}
 		}
-		rows = append(rows, listRow(agent.Name, status, width, i == cursor))
+		badge := " (off)"
+		if agent.Status == agents.StatusInstalled {
+			badge = " (CLI)"
+		} else if agent.Status == agents.StatusConfigFound {
+			badge = " (cfg)"
+		}
+		row := listRow(agent.Agent.Name, badge+status, width, i == cursor)
+		if agent.Status == agents.StatusNotInstalled && i != cursor {
+			row = faint.Render(row)
+		}
+		rows = append(rows, row)
 	}
 	return rows
 }
@@ -252,15 +353,37 @@ func listRow(label, suffix string, width int, selected bool) string {
 }
 
 func (m *Model) previewLines() []string {
+	skill := m.selectedSkill()
+	if skill == nil {
+		names := []string{}
+		for _, d := range m.detected {
+			if d.Detected() {
+				names = append(names, d.Agent.Name)
+			}
+		}
+		detected := strings.Join(names, ", ")
+		if detected == "" {
+			detected = "none (press a in Agents to view all)"
+		}
+		emptyLines := []string{
+			"No skill selected",
+			"Get started:",
+			"  n  Create a new skill in the central store",
+			"  I  Install a skill from a Git repository",
+			"  m  Open contextual actions menu",
+			"  r  Rescan agent skill directories",
+			"Detected CLI agents: " + detected,
+		}
+		if w := m.layout().right - 4; w > 0 {
+			return wrap(strings.Join(emptyLines, "\n"), w)
+		}
+		return emptyLines
+	}
 	if m.tabs == 1 {
 		if m.diff == "" {
 			return []string{"No version diff to display"}
 		}
 		return wrap(m.diff, m.layout().right-4)
-	}
-	skill := m.selectedSkill()
-	if skill == nil {
-		return []string{"No skill selected", "", "Install a skill in an agent directory,", "then press r to rescan."}
 	}
 	if m.tabs == 0 {
 		if len(skill.Installations) != 0 && skill.Installations[0].Broken {
@@ -274,10 +397,43 @@ func (m *Model) previewLines() []string {
 	}
 	if skill.InStore {
 		lines = append(lines, "", "Store: "+skill.StorePath)
+		if _, linked := skillBadges(*skill); linked > 0 {
+			lines = append(lines, fmt.Sprintf("Shared impact: edits apply to %d linked agent(s)", linked))
+		}
+		if update := m.updates[storeKey(skill)]; update.State == store.CheckUpdateAvailable {
+			lines = append(lines, fmt.Sprintf("  Update available (%s → %s)", shortCommit(update.CurrentCommit), shortCommit(update.RemoteCommit)))
+		}
 		if m.dirty[skill.StorePath] {
-			lines = append(lines, "Git: unsaved changes (*)")
+			lines = append(lines, "Local version: unsaved changes (*) — press u to save local version")
 		} else {
-			lines = append(lines, "Git: no unsaved changes")
+			lines = append(lines, "Local version: clean (no unsaved changes)")
+		}
+		if m.upstream != nil {
+			source := m.upstream.Source
+			ref := source.Ref
+			if ref == "" {
+				ref = "HEAD"
+			}
+			switch {
+			case !m.upstream.HasSource:
+				lines = append(lines, "Source: local only (no Git upstream)")
+			case m.upstream.Pinned:
+				pinLabel := ref + " · " + shortCommit(source.Commit)
+				if strings.HasPrefix(source.Commit, ref) {
+					pinLabel = shortCommit(source.Commit)
+				}
+				lines = append(lines,
+					fmt.Sprintf("Source: Git (%s · pinned)", pinLabel),
+					"  "+source.URL,
+					"  Pinned install (will not auto-update)",
+				)
+			default:
+				lines = append(lines,
+					fmt.Sprintf("Source: Git (%s · %s)", ref, shortCommit(source.Commit)),
+					"  "+source.URL,
+					"  Press U to update from source",
+				)
+			}
 		}
 	} else {
 		lines = append(lines, "", "Store: not imported (i to import)")
@@ -329,6 +485,22 @@ func (m *Model) helpRows() int { return max(1, min(17, m.height-5)) }
 
 func (m *Model) helpLimit() int {
 	return max(0, len(wrap(helpText, min(m.width-4, 70)-4))-m.helpRows())
+}
+
+func (m *Model) dialogDetailLimit(d *dialog) int {
+	if d == nil || len(d.options) == 0 {
+		return 0
+	}
+	width := min(m.width-4, 76)
+	detailLines := wrap(d.detail, width-4)
+	maxRows := max(1, m.height-5)
+	optCount := len(d.options)
+	if optCount+4 > maxRows {
+		optCount = max(1, maxRows-4)
+	}
+	optLines := optCount + 3
+	detailRows := max(1, maxRows-optLines)
+	return max(0, len(detailLines)-detailRows)
 }
 
 func wrap(text string, width int) []string {

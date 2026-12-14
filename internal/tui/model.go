@@ -2,6 +2,8 @@ package tui
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"time"
@@ -28,9 +30,14 @@ type Model struct {
 	home, project string
 	store         *store.Store
 
+	detected            []agents.DetectedAgent
+	detect              func(string, string) []agents.DetectedAgent
+	showAllAgents       bool
 	skills              []agents.Skill
 	matches             []int
 	versions            []store.Version
+	upstream            *store.UpstreamStatus
+	updates             map[string]store.UpstreamCheckResult
 	focus               pane
 	cursor              [paneCount]int
 	scope               string
@@ -46,6 +53,7 @@ type Model struct {
 	cancel              context.CancelFunc
 	busy                string
 	selectNext          string
+	afterScan           func(*Model) tea.Cmd
 	baseHash, baseSkill string
 	previewCmd          tea.Cmd
 	previewCancel       context.CancelFunc
@@ -62,7 +70,7 @@ type Model struct {
 }
 
 func New(home, project string, storage *store.Store) *Model {
-	return &Model{home: home, project: project, store: storage, scope: agents.Global, loading: true}
+	return &Model{home: home, project: project, store: storage, scope: agents.Global, loading: true, detect: agents.Detect, updates: make(map[string]store.UpstreamCheckResult)}
 }
 
 func (m *Model) Init() tea.Cmd { return func() tea.Msg { return startScan{} } }
@@ -78,6 +86,7 @@ type previewResult struct {
 	id, offset int
 	history    bool
 	versions   []store.Version
+	upstream   *store.UpstreamStatus
 	hash, diff string
 	err        error
 }
@@ -130,6 +139,7 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.setStatus("Load preview failed", msg.err)
 			} else if msg.history {
 				m.versions = msg.versions
+				m.upstream = msg.upstream
 				for i, version := range m.versions {
 					if version.Hash == msg.hash {
 						m.cursor[versionsPane] = i
@@ -146,6 +156,7 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.id == m.scanID {
 			m.loading = false
 			if msg.err != nil {
+				m.afterScan = nil
 				m.setStatus("Scan failed", msg.err)
 			} else {
 				selected := m.selectedSkill()
@@ -161,12 +172,23 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					selected = &agents.Skill{InStore: true, StorePath: m.selectNext}
 					m.selectNext = ""
 				}
+				oldID := ""
+				if selected := m.selectedAgent(); selected != nil {
+					oldID = selected.Agent.ID
+				}
+				m.detected = msg.detected
+				m.selectAgentID(oldID)
 				m.skills, m.dirty = msg.skills, msg.dirty
 				m.selectFiltered(selected)
 				if skill := m.selectedSkill(); !msg.periodic || skill == nil || skill.Identity() != identity {
 					offset, hash = 0, ""
 				}
 				m.loadVersionsAt(hash, offset)
+				if m.afterScan != nil {
+					next := m.afterScan
+					m.afterScan = nil
+					return m, next(m)
+				}
 			}
 		}
 	case refreshTick:
@@ -176,6 +198,95 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, tick()
 	case editorResult:
 		m.setStatus("Editor closed", msg.err)
+		return m, m.refresh()
+	case upstreamResult:
+		m.busy = ""
+		if errors.Is(msg.err, store.ErrUpstreamConflict) {
+			m.status, m.failed = "Upstream merge conflict for "+msg.name, true
+			m.dialog = &dialog{title: "Upstream merge conflict · " + msg.name, detail: "Local edits conflicted with upstream; the stored skill was left unchanged.\n\n" + msg.err.Error()}
+			return m, nil
+		}
+		if msg.err != nil {
+			m.setStatus("Update from source failed", msg.err)
+			return m, nil
+		}
+		switch msg.result.Outcome {
+		case store.UpstreamUpdated:
+			delete(m.updates, msg.key)
+			m.setStatus(fmt.Sprintf("Updated %s from source (%s → %s)", msg.name, shortCommit(msg.result.PreviousCommit), shortCommit(msg.result.Commit)), nil)
+		case store.UpstreamUpToDate:
+			delete(m.updates, msg.key)
+			m.setStatus(fmt.Sprintf("%s is already up to date (%s)", msg.name, shortCommit(msg.result.Commit)), nil)
+		case store.UpstreamPinned:
+			m.setStatus(fmt.Sprintf("%s is pinned to %s (%s); not updated", msg.name, msg.result.Ref, shortCommit(msg.result.Commit)), nil)
+		}
+		return m, m.refresh()
+	case checkUpdatesResult:
+		m.busy = ""
+		m.updates = make(map[string]store.UpstreamCheckResult, len(msg.results))
+		var lines []string
+		var availableKeys []string
+		for _, result := range msg.results {
+			m.updates[result.Key] = result
+			line := fmt.Sprintf("%s: %s", result.Key, result.State)
+			if result.State == store.CheckUpdateAvailable && result.CurrentCommit != "" && result.RemoteCommit != "" {
+				line = fmt.Sprintf("%s: update available (%s → %s)", result.Key, shortCommit(result.CurrentCommit), shortCommit(result.RemoteCommit))
+			}
+			if result.Dirty {
+				line += " [dirty]"
+			}
+			if result.Error != "" {
+				line += " — " + result.Error
+			}
+			lines = append(lines, line)
+			if result.State == store.CheckUpdateAvailable {
+				availableKeys = append(availableKeys, result.Key)
+			}
+		}
+		if len(lines) == 0 {
+			lines = append(lines, "No stored skills to check.")
+		}
+		m.setStatus(fmt.Sprintf("%d updates available", len(availableKeys)), msg.err)
+		options := []dialogOption{}
+		if len(availableKeys) > 0 {
+			keys := append([]string(nil), availableKeys...)
+			options = append(options, dialogOption{fmt.Sprintf("Update available skills (%d)", len(keys)), func() tea.Cmd {
+				m.busy = "Updating sources"
+				return func() tea.Msg {
+					results, err := m.store.UpdateSkillsFromUpstream(keys)
+					return batchUpdateResult{results, err}
+				}
+			}})
+		}
+		options = append(options, dialogOption{"Close", func() tea.Cmd { return nil }})
+		m.dialog = &dialog{title: "Source updates", detail: strings.Join(lines, "\n"), options: options}
+		return m, nil
+	case batchUpdateResult:
+		m.busy = ""
+		var lines []string
+		updated, failed := 0, 0
+		for _, result := range msg.results {
+			line := fmt.Sprintf("%s: %s", result.Key, result.Outcome)
+			if result.Outcome == store.BatchUpdated && result.PreviousCommit != "" && result.Commit != "" {
+				line = fmt.Sprintf("%s: updated (%s → %s)", result.Key, shortCommit(result.PreviousCommit), shortCommit(result.Commit))
+			}
+			if result.Error != "" {
+				line += " — " + result.Error
+				failed++
+			}
+			lines = append(lines, line)
+			if result.Outcome == store.BatchUpdated || result.Outcome == store.BatchUpToDate {
+				delete(m.updates, result.Key)
+			}
+			if result.Outcome == store.BatchUpdated {
+				updated++
+			}
+		}
+		if len(lines) == 0 {
+			lines = append(lines, "No stored skills to update.")
+		}
+		m.status, m.failed = fmt.Sprintf("%d updated, %d failed", updated, failed), failed > 0 || msg.err != nil
+		m.dialog = &dialog{title: "Update results", detail: strings.Join(lines, "\n"), options: []dialogOption{{"Close", func() tea.Cmd { return nil }}}}
 		return m, m.refresh()
 	case operationResult:
 		m.busy = ""
@@ -188,12 +299,116 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m, nil
 		}
-		m.setStatus(msg.text, msg.err)
+		if msg.results != nil {
+			ok, failed := 0, 0
+			names := []string{}
+			lines := []string{}
+			for _, r := range msg.results {
+				if r.Error != "" {
+					failed++
+					lines = append(lines, r.Agent+": [error] "+r.Error)
+				} else {
+					ok++
+					names = append(names, r.Agent)
+					lines = append(lines, r.Agent+": [ok] "+r.Status)
+				}
+			}
+			if failed > 0 {
+				m.status = fmt.Sprintf("%s: %d ok, %d failed", msg.text, ok, failed)
+				m.failed = true
+				m.dialog = &dialog{title: "Share results · " + msg.resultsTitle, detail: strings.Join(lines, "\n")}
+			} else if msg.err != nil {
+				m.setStatus(msg.text, msg.err)
+			} else if ok == 0 {
+				m.setStatus(msg.text+": no managed links in "+m.scope, nil)
+			} else {
+				prep := "with"
+				if strings.HasPrefix(msg.text, "Unshared ") {
+					prep = "from"
+				}
+				noun := "agents"
+				if ok == 1 {
+					noun = "agent"
+				}
+				m.setStatus(fmt.Sprintf("%s %s %d %s (%s)", msg.text, prep, ok, noun, strings.Join(names, ", ")), nil)
+			}
+		} else {
+			m.setStatus(msg.text, msg.err)
+		}
 		if msg.err != nil {
+			m.afterScan = nil
 			m.selectNext = ""
 		}
 		return m, m.refresh()
 	case tea.MouseMsg:
+		if msg.Button == tea.MouseButtonLeft && msg.Action == tea.MouseActionPress && m.dialog == nil && !m.help && !m.filter {
+			l := m.layout()
+			if msg.X < 0 || msg.Y < 0 || msg.Y >= l.body || msg.X >= m.width {
+				break
+			}
+			if msg.X < l.left {
+				if msg.Y < l.skills {
+					if m.focus != skillsPane {
+						m.setFocus(skillsPane)
+					}
+					row := msg.Y - 2
+					if row >= 0 && row < l.skills-3 && len(m.matches) > 0 {
+						start, end := window(m.cursor[skillsPane], len(m.matches), l.skills-3)
+						idx := start + row
+						if idx < end && idx != m.cursor[skillsPane] {
+							m.cursor[skillsPane] = idx
+							m.loadVersions()
+						}
+					}
+				} else if msg.Y < l.skills+l.agents {
+					if m.focus != agentsPane {
+						m.setFocus(agentsPane)
+					}
+					visible := m.visibleAgents()
+					row := msg.Y - l.skills - 2
+					if row >= 0 && row < l.agents-3 {
+						start, end := window(m.cursor[agentsPane], len(visible), l.agents-3)
+						idx := start + row
+						if idx < end {
+							m.cursor[agentsPane] = idx
+						}
+					}
+				} else {
+					if m.focus != versionsPane {
+						m.setFocus(versionsPane)
+					}
+					vh := l.body - l.skills - l.agents
+					row := msg.Y - l.skills - l.agents - 2
+					if row >= 0 && row < vh-3 && len(m.versions) > 0 {
+						start, end := window(m.cursor[versionsPane], len(m.versions), vh-3)
+						idx := start + row
+						if idx < end && idx != m.cursor[versionsPane] {
+							m.cursor[versionsPane] = idx
+							m.previewOffset = 0
+							m.loadDiff()
+						}
+					}
+				}
+			} else {
+				if m.focus != previewPane {
+					m.setFocus(previewPane)
+				}
+				if msg.Y == 1 {
+					col := msg.X - l.left - 2
+					_, spans := previewHeader(l.right-4, m.tabs)
+					for tab, span := range spans {
+						if col >= span[0] && col < span[1] {
+							if m.tabs != tab {
+								m.tabs = tab
+								m.previewOffset = 0
+								m.loadDiff()
+							}
+							break
+						}
+					}
+				}
+			}
+		}
 		switch msg.Button {
 		case tea.MouseButtonWheelUp:
 			m.scrollPreview(-3)
@@ -220,7 +435,7 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.dialog != nil {
 			return m, m.handleDialog(msg)
 		}
-		if m.busy != "" && strings.Contains("i u n R x e D S r s c enter I U y z  ", key) {
+		if m.busy != "" && strings.Contains("i u n R x e D S r s c enter I U C y z m  ", key) {
 			return m, nil
 		}
 		if m.help {
@@ -269,6 +484,8 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.scrollPreview(m.previewRows())
 		case "pgup":
 			m.scrollPreview(-m.previewRows())
+		case "m":
+			m.actionsDialog()
 		case "?":
 			m.help, m.helpOffset = true, 0
 		case "!":
@@ -302,6 +519,21 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.query = ""
 				m.applyFilter(selected)
 			}
+		case "a":
+			if m.busy != "" {
+				return m, nil
+			}
+			id := ""
+			if selected := m.selectedAgent(); selected != nil {
+				id = selected.Agent.ID
+			}
+			m.showAllAgents = !m.showAllAgents
+			m.selectAgentID(id)
+			if m.showAllAgents {
+				m.setStatus("Showing all supported agents", nil)
+			} else {
+				m.setStatus("Showing detected agents only", nil)
+			}
 		case "g":
 			if m.scope == agents.Global {
 				m.scope = agents.Project
@@ -331,6 +563,15 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.installDialog()
 		case "U":
 			return m, m.upstreamUpdate()
+		case "C":
+			if m.busy != "" {
+				return m, nil
+			}
+			m.busy = "Checking Git sources"
+			return m, func() tea.Msg {
+				results, err := m.store.CheckAllUpstreamsContext(context.Background())
+				return checkUpdatesResult{results, err}
+			}
 		case "v":
 			skill, version := m.selectedSkill(), m.selectedVersion()
 			if m.origin == versionsPane && skill != nil && version != nil {
@@ -345,13 +586,17 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.loadDiff()
 			}
 		case "S":
-			m.batchDialog()
+			m.openShareFlow()
 		case "r":
 			m.setStatus("Rescanned skills", nil)
 			return m, m.refresh()
 		case "s", " ":
 			if m.focus == agentsPane {
 				return m, m.toggleShare()
+			}
+			if m.focus == skillsPane && key == "s" {
+				m.openShareFlow()
+				return m, nil
 			}
 		case "enter", "c":
 			if m.focus == versionsPane {
@@ -399,13 +644,56 @@ func (m *Model) setFocus(focus pane) {
 	m.loadDiff()
 }
 
+func (m *Model) detectedCount() int {
+	count := 0
+	for _, d := range m.detected {
+		if d.Detected() {
+			count++
+		}
+	}
+	return count
+}
+
+func (m *Model) visibleAgents() []agents.DetectedAgent {
+	if m.detected == nil {
+		return agents.DetectWith("", "", nil)
+	}
+	var detected []agents.DetectedAgent
+	for _, d := range m.detected {
+		if d.Detected() {
+			detected = append(detected, d)
+		}
+	}
+	if m.showAllAgents || len(detected) == 0 {
+		return m.detected
+	}
+	return detected
+}
+func (m *Model) selectedAgent() *agents.DetectedAgent {
+	list := m.visibleAgents()
+	i := m.cursor[agentsPane]
+	if i < 0 || i >= len(list) {
+		return nil
+	}
+	return &list[i]
+}
+func (m *Model) selectAgentID(id string) {
+	list := m.visibleAgents()
+	for i, d := range list {
+		if id != "" && d.Agent.ID == id {
+			m.cursor[agentsPane] = i
+			return
+		}
+	}
+	m.cursor[agentsPane] = clampCursor(m.cursor[agentsPane], len(list))
+}
 func (m *Model) move(delta int) {
 	var count int
 	switch m.focus {
 	case skillsPane:
 		count = len(m.matches)
 	case agentsPane:
-		count = len(agents.Supported)
+		count = len(m.visibleAgents())
 	case versionsPane:
 		count = len(m.versions)
 	}
@@ -447,6 +735,7 @@ type scanResult struct {
 	id       int
 	periodic bool
 	skills   []agents.Skill
+	detected []agents.DetectedAgent
 	dirty    map[string]bool
 	err      error
 }
@@ -473,10 +762,13 @@ func (m *Model) scan(periodic bool) tea.Cmd {
 	m.cancel = cancel
 	m.scanID++
 	m.loading = true
-	id, home, project, storage := m.scanID, m.home, m.project, m.store
+	id, home, project, storage, detect := m.scanID, m.home, m.project, m.store, m.detect
+	if detect == nil {
+		detect = agents.Detect
+	}
 	return func() tea.Msg {
 		skills, err := agents.ScanContext(ctx, home, project, storage.Path)
-		result := scanResult{id: id, periodic: periodic, skills: skills, dirty: make(map[string]bool), err: err}
+		result := scanResult{id: id, periodic: periodic, skills: skills, detected: detect(home, project), dirty: make(map[string]bool), err: err}
 		for _, skill := range skills {
 			if ctx.Err() != nil {
 				break
@@ -544,6 +836,7 @@ func (m *Model) startPreview() (context.Context, int) {
 func (m *Model) loadVersionsAt(hash string, offset int) {
 	ctx, id := m.startPreview()
 	m.versions = nil
+	m.upstream = nil
 	m.diff = ""
 	m.cursor[versionsPane], m.previewOffset = 0, 0
 	skill := m.selectedSkill()
@@ -555,7 +848,11 @@ func (m *Model) loadVersionsAt(hash string, offset int) {
 	m.reading = true
 	m.previewCmd = func() tea.Msg {
 		versions, err := storage.HistoryContext(ctx, key)
-		return previewResult{id: id, history: true, versions: versions, hash: hash, offset: offset, err: err}
+		status, statusErr := storage.UpstreamStatusContext(ctx, key)
+		if err == nil {
+			err = statusErr
+		}
+		return previewResult{id: id, history: true, versions: versions, upstream: &status, hash: hash, offset: offset, err: err}
 	}
 }
 
@@ -623,7 +920,10 @@ func (m *Model) importSkill() tea.Cmd {
 	}
 	source := skill.Installations[0]
 	if m.focus == agentsPane {
-		agent := agents.Supported[m.cursor[agentsPane]]
+		agent := m.selectedAgent()
+		if agent == nil {
+			return nil
+		}
 		if installation := installationFor(skill, agent.ID, m.scope); installation != nil {
 			source = *installation
 		}
@@ -662,11 +962,33 @@ func installationFor(skill *agents.Skill, agentID, scope string) *agents.Install
 
 func (m *Model) toggleShare() tea.Cmd {
 	skill := m.selectedSkill()
-	if skill == nil || !skill.InStore {
-		m.setStatus("Import a skill with i before sharing", nil)
+	if skill == nil {
+		m.setStatus("No skill selected", nil)
 		return nil
 	}
-	agent := agents.Supported[m.cursor[agentsPane]]
+	if !skill.InStore {
+		var targetID, targetName string
+		if target := m.selectedAgent(); target != nil {
+			targetID, targetName = target.ID, target.Name
+		}
+		targetScope := m.scope
+		m.confirmImportShare(func(m *Model) tea.Cmd {
+			if targetID != "" {
+				if refreshed := m.selectedSkill(); refreshed != nil {
+					if inst := installationFor(refreshed, targetID, targetScope); inst != nil && inst.PointsToStore {
+						m.setStatus("Imported and linked "+refreshed.Name+" for "+targetName, nil)
+						return nil
+					}
+				}
+			}
+			return m.toggleShare()
+		})
+		return nil
+	}
+	agent := m.selectedAgent()
+	if agent == nil {
+		return nil
+	}
 	dir := agent.SkillDir(m.home, m.project, m.scope)
 	if m.scope == agents.Project && filepath.Clean(dir) == filepath.Clean(agent.SkillDir(m.home, m.project, agents.Global)) {
 		m.setStatus("Press g to switch to global scope; the project and global skill directories are the same", nil)
@@ -675,6 +997,11 @@ func (m *Model) toggleShare() tea.Cmd {
 	boundary := agent.SkillBoundary(m.home, m.project, m.scope)
 	key, storage := storeKey(skill), m.store
 	installation := installationFor(skill, agent.ID, m.scope)
+	others := agents.SharedConsumers(agent.ID, m.home, m.project, m.scope)
+	names := []string{}
+	for _, o := range others {
+		names = append(names, o.Name)
+	}
 	if installation != nil {
 		if installation.Broken {
 			m.setStatus("Broken link; use D to inspect and repair it", nil)
@@ -685,9 +1012,18 @@ func (m *Model) toggleShare() tea.Cmd {
 			return nil
 		}
 		path := installation.Path
-		return m.perform("Unshared "+skill.Name+" from "+agent.Name, func() error {
-			return storage.UnshareInstallation(key, path, boundary)
-		})
+		run := func() tea.Cmd {
+			return m.perform("Unshared "+skill.Name+" from "+agent.Name, func() error { return storage.UnshareInstallation(key, path, boundary) })
+		}
+		if len(names) > 0 {
+			m.dialog = &dialog{title: "Unshare shared path", confirm: true, detail: fmt.Sprintf("%s shares this path with %s. Unshare from all of them? (y/n)", agent.Name, strings.Join(names, ", ")), submit: func(string) tea.Cmd { return run() }}
+			return nil
+		}
+		return run()
 	}
-	return m.perform("Shared "+skill.Name+" with "+agent.Name, func() error { return storage.ShareToAgent(key, dir, boundary) })
+	action := "Shared " + skill.Name + " with " + agent.Name
+	if len(names) > 0 {
+		action += " (shared with " + strings.Join(names, ", ") + ")"
+	}
+	return m.perform(action, func() error { return storage.ShareToAgent(key, dir, boundary) })
 }
