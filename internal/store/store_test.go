@@ -2,6 +2,7 @@ package store
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -198,6 +199,37 @@ func TestImportShareUpdateDiffAndRestore(t *testing.T) {
 		t.Fatalf("unshare left a link: %v", err)
 	}
 	assertContent(t, filepath.Join(stored, "SKILL.md"), "version one\n")
+}
+
+func TestSnapshotsIncludeGloballyIgnoredAssets(t *testing.T) {
+	root := t.TempDir()
+	s := New(filepath.Join(root, "store"))
+	if err := s.EnsureInit(); err != nil {
+		t.Fatal(err)
+	}
+	excludes := filepath.Join(root, "global-gitignore")
+	writeFile(t, excludes, "*.asset\n")
+	gitRun(t, s, "config", "--local", "core.excludesfile", excludes)
+	source := filepath.Join(root, "source")
+	writeFile(t, filepath.Join(source, "SKILL.md"), "# Guide")
+	writeFile(t, filepath.Join(source, "initial.asset"), "included on import")
+	ignored, err := exec.Command("git", "-C", s.Path, "check-ignore", "--", "guide/initial.asset").CombinedOutput()
+	if err != nil || strings.TrimSpace(string(ignored)) != "guide/initial.asset" {
+		t.Fatalf("expected global exclude to match the initial asset, got %q, %v", ignored, err)
+	}
+	if err := s.ImportSkill("guide", source, false); err != nil {
+		t.Fatal(err)
+	}
+	if got := gitRun(t, s, "show", "HEAD:guide/initial.asset"); got != "included on import" {
+		t.Fatalf("initial snapshot has wrong asset contents: %q", got)
+	}
+	writeFile(t, filepath.Join(s.Path, "guide", "later.asset"), "included on update")
+	if err := s.UpdateSkill("guide", "Save new asset"); err != nil {
+		t.Fatal(err)
+	}
+	if got := gitRun(t, s, "show", "HEAD:guide/later.asset"); got != "included on update" {
+		t.Fatalf("later snapshot has wrong asset contents: %q", got)
+	}
 }
 
 func TestRestoreRejectsUnsavedChanges(t *testing.T) {

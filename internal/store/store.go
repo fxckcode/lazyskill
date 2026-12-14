@@ -375,7 +375,7 @@ func (s *Store) UpdateSkill(skillName, message string) error {
 }
 
 func (s *Store) commitSkill(skillName, message string) error {
-	if _, err := s.git("add", "-A", "--", skillName); err != nil {
+	if _, err := s.git("add", "-f", "-A", "--", skillName); err != nil {
 		return err
 	}
 	status, err := s.git("status", "--porcelain", "--", skillName)
