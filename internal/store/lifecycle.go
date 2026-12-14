@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/fxckcode/lazyskill/internal/agents"
@@ -126,14 +127,18 @@ func (s *Store) rollbackNew(name string, cause error) error {
 }
 
 func (s *Store) DeleteSkill(name, home, project string) error {
-	return s.changeKey(name, "", home, project)
+	return s.changeKey(name, "", home, project, false)
 }
 
 func (s *Store) RenameSkill(old, next, home, project string) error {
+	return s.RenameSkillWithOptions(old, next, home, project, false)
+}
+
+func (s *Store) RenameSkillWithOptions(old, next, home, project string, force bool) error {
 	if err := validateName(next); err != nil {
 		return err
 	}
-	return s.changeKey(old, next, home, project)
+	return s.changeKey(old, next, home, project, !force)
 }
 
 func (s *Store) DuplicateSkill(src, dst string) (string, error) {
@@ -172,7 +177,8 @@ func (s *Store) DuplicateSkill(src, dst string) (string, error) {
 		if err := os.Mkdir(staged, 0700); err != nil {
 			return errors.Join(err, os.RemoveAll(tmp))
 		}
-		if err := s.writeMetadata(journalFile, mutationJournal{Head: head, Key: dst, Stage: filepath.Base(tmp)}); err != nil {
+		journal := mutationJournal{Head: head, Key: dst, Stage: filepath.Base(tmp)}
+		if err := s.beginMutation(&journal); err != nil {
 			return errors.Join(err, os.RemoveAll(tmp))
 		}
 		rollback := func(err error) error { return errors.Join(err, s.recoverMutation()) }
@@ -190,7 +196,7 @@ func (s *Store) DuplicateSkill(src, dst string) (string, error) {
 		if err := os.Rename(staged, target); err != nil {
 			return rollback(err)
 		}
-		if err := s.commitSkill(dst, "Duplicate skill "+src+" to "+dst); err != nil {
+		if err := s.commitMutation(journal, "Duplicate skill "+src+" to "+dst); err != nil {
 			return rollback(err)
 		}
 		return s.recoverMutation()
@@ -278,14 +284,11 @@ func replaceManifest(path string, content []byte, mode os.FileMode) error {
 	return os.Rename(tmp.Name(), path)
 }
 
-func (s *Store) changeKey(old, next, home, project string) error {
+func (s *Store) changeKey(old, next, home, project string, requireCurrentLinks bool) error {
 	if err := validateName(old); err != nil {
 		return err
 	}
 	return s.lock(func() error {
-		if err := s.ensureInit(); err != nil {
-			return err
-		}
 		source := filepath.Join(s.Path, old)
 		info, err := os.Lstat(source)
 		if err != nil {
@@ -300,7 +303,7 @@ func (s *Store) changeKey(old, next, home, project string) error {
 			}
 			return fmt.Errorf("skill %s has unsaved changes; save a snapshot first", old)
 		}
-		links, err := s.links(old, home, project)
+		links, err := s.links(old, home, project, requireCurrentLinks)
 		if err != nil {
 			return err
 		}
@@ -309,6 +312,9 @@ func (s *Store) changeKey(old, next, home, project string) error {
 				link.root.Close()
 			}
 		}()
+		if err := s.ensureInit(); err != nil {
+			return err
+		}
 		target := filepath.Join(s.Path, next)
 		head, err := s.git("rev-parse", "HEAD")
 		if err != nil {
@@ -328,7 +334,7 @@ func (s *Store) changeKey(old, next, home, project string) error {
 		for _, link := range links {
 			journal.Links[filepath.Join(link.root.Name(), link.path)] = link.oldTarget
 		}
-		msg, keys := "Rename skill "+old+" to "+next, []string{next}
+		msg := "Rename skill " + old + " to " + next
 		if next == "" {
 			tmp, err := os.MkdirTemp(filepath.Join(s.Path, ".git"), "delete-")
 			if err != nil {
@@ -336,14 +342,14 @@ func (s *Store) changeKey(old, next, home, project string) error {
 			}
 			defer os.Remove(tmp)
 			journal.Stage = filepath.Join(".git", filepath.Base(tmp))
-			target, msg, keys = filepath.Join(tmp, old), "Delete skill "+old, nil
+			target, msg = filepath.Join(tmp, old), "Delete skill "+old
 		}
 		if _, err := os.Lstat(target); err == nil {
 			return fmt.Errorf("store path %s already exists", target)
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
-		if err := s.writeMetadata(journalFile, journal); err != nil {
+		if err := s.beginMutation(&journal); err != nil {
 			return err
 		}
 		rollback := func(cause error) error { return errors.Join(cause, s.recoverMutation()) }
@@ -372,7 +378,7 @@ func (s *Store) changeKey(old, next, home, project string) error {
 				}
 			}
 		}
-		if err := s.commitSkill(old, msg, keys...); err != nil {
+		if err := s.commitMutation(journal, msg); err != nil {
 			return rollback(err)
 		}
 		return s.recoverMutation()
@@ -385,7 +391,7 @@ type managedLink struct {
 	manifest        bool
 }
 
-func (s *Store) links(name, home, project string) (links []managedLink, retErr error) {
+func (s *Store) links(name, home, project string, requireCurrent bool) (links []managedLink, retErr error) {
 	skills, err := agents.Scan(home, project, s.Path)
 	if err != nil {
 		return nil, err
@@ -402,12 +408,14 @@ func (s *Store) links(name, home, project string) (links []managedLink, retErr e
 	if err != nil {
 		return links, err
 	}
+	var stale []string
 	for full, key := range registry {
 		if key != name {
 			continue
 		}
 		root, path, err := registeredPath(full)
 		if errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrInvalid) {
+			stale = append(stale, full)
 			continue
 		}
 		if err != nil {
@@ -416,15 +424,21 @@ func (s *Store) links(name, home, project string) (links []managedLink, retErr e
 		actualKey, raw, err := s.linkKey(root, path)
 		if err != nil || actualKey != name {
 			root.Close()
+			stale = append(stale, full)
 			continue
 		}
 		resolved, err := resolvedAbs(full)
 		if err != nil {
 			root.Close()
+			stale = append(stale, full)
 			continue
 		}
 		seen[full] = true
 		links = append(links, managedLink{root, path, raw, filepath.Base(resolved) == "SKILL.md"})
+	}
+	if requireCurrent && len(stale) > 0 {
+		sort.Strings(stale)
+		return links, fmt.Errorf("cannot rename %s: missing or stale registered links at %s; restore these paths or explicitly accept dangling links with rename --force", name, strings.Join(stale, ", "))
 	}
 	for _, skill := range skills {
 		if !skill.InStore || filepath.Base(skill.StorePath) != name {
@@ -435,8 +449,11 @@ func (s *Store) links(name, home, project string) (links []managedLink, retErr e
 				continue
 			}
 			boundary := home
-			if inst.Scope == agents.Project {
-				boundary = project
+			for _, agent := range agents.Supported {
+				if agent.ID == inst.AgentID {
+					boundary = agent.SkillBoundary(home, project, inst.Scope)
+					break
+				}
 			}
 			root, path, err := scopedPath(boundary, inst.Path)
 			if err != nil {

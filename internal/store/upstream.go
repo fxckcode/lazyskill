@@ -34,7 +34,7 @@ func (s *Store) rejectSubmodules(revision string) error {
 	for _, entry := range strings.Split(tree, "\x00") {
 		mode, path, _ := strings.Cut(entry, "\t")
 		if strings.HasPrefix(mode, "160000 ") || strings.EqualFold(filepath.Base(path), ".gitmodules") {
-			return fmt.Errorf("Git submodules are not supported: %s", path)
+			return fmt.Errorf("upstream repositories with Git submodules are not supported: %s", path)
 		}
 	}
 	return nil

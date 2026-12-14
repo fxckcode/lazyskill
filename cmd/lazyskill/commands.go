@@ -16,14 +16,14 @@ import (
 )
 
 type commandOptions struct {
-	json, keepCopy, fix, upstream                 bool
+	json, keepCopy, fix, upstream, force          bool
 	name, ref, description, message, agent, scope string
 }
 
 var commandUsage = map[string]string{
 	"list": "", "show": "<key|path>", "edit": "<key|path>", "version": "",
 	"import": "<path> [--name KEY] [--keep-copy]", "install": "<url> [--name KEY] [--ref REF]",
-	"create": "<key> [--description TEXT]", "rename": "<old-key> <new-key>", "delete": "<key>", "duplicate": "<key> <new-key>",
+	"create": "<key> [--description TEXT]", "rename": "<old-key> <new-key> [--force]", "delete": "<key>", "duplicate": "<key> <new-key>",
 	"share": "<key> --agent ID|all [--scope global|project]", "unshare": "<key> --agent ID|all [--scope global|project]",
 	"update": "<key> [--message TEXT | --upstream]", "history": "<key>", "diff": "<key> [<from> [<to>]]",
 	"checkout": "<key> <commit>", "restore": "<key> <commit>", "doctor": "[--fix]",
@@ -42,6 +42,9 @@ func (o commandOptions) run(command string, args []string, home, project string,
 	if len(args) < limit[0] || len(args) > limit[1] {
 		return usageError{fmt.Errorf("wrong number of arguments for %s (try --help)", command)}
 	}
+	if o.force && command != "rename" {
+		return usageError{errors.New("--force is only supported by rename")}
+	}
 	encode := json.NewEncoder(out)
 	writeText := func(key, text string) error {
 		if o.json {
@@ -57,6 +60,11 @@ func (o commandOptions) run(command string, args []string, home, project string,
 	var err error
 	switch command {
 	case "list":
+		for _, issue := range storage.MetadataIssues() {
+			if _, err := fmt.Fprintf(stderr, "%s: %s (%s)\n", issue.Kind, issue.Path, issue.Detail); err != nil {
+				return err
+			}
+		}
 		skills, err := agents.Scan(home, project, storage.Path)
 		if err != nil {
 			return err
@@ -131,7 +139,7 @@ func (o commandOptions) run(command string, args []string, home, project string,
 		}
 		return writeText("path", path)
 	case "rename":
-		err = storage.RenameSkill(name, args[1], home, project)
+		err = storage.RenameSkillWithOptions(name, args[1], home, project, o.force)
 	case "duplicate":
 		path, err := storage.DuplicateSkill(name, args[1])
 		if err != nil {

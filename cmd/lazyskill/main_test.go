@@ -81,6 +81,22 @@ func TestExplicitPathAndDuplicateJSON(t *testing.T) {
 	}
 }
 
+func TestListReportsStoreMetadataWithoutChangingJSON(t *testing.T) {
+	path := t.TempDir()
+	for file, content := range map[string]string{".lazyskill-links.json": "invalid", ".lazyskill-journal.json": "{}"} {
+		if err := os.WriteFile(filepath.Join(path, file), []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var out, stderr bytes.Buffer
+	if err := run([]string{"list", "--store", path, "--dir", t.TempDir(), "--json"}, &out, &stderr); err != nil {
+		t.Fatal(err)
+	}
+	if !json.Valid(out.Bytes()) || !strings.Contains(stderr.String(), "corrupt link registry") || !strings.Contains(stderr.String(), "pending recovery") {
+		t.Fatalf("list stdout=%q stderr=%q", out.String(), stderr.String())
+	}
+}
+
 func TestVersion(t *testing.T) {
 	t.Setenv("HOME", "")
 	var output bytes.Buffer

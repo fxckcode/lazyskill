@@ -82,7 +82,7 @@ func (s *Store) ensureInit() error {
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	const excludes = "/.lazyskill-links.json\n/.lazyskill-journal.json\n/.lazyskill-meta-*"
+	const excludes = "/.lazyskill-links.json\n/.lazyskill-links.json.bak\n/.lazyskill-journal.json\n/.lazyskill-meta-*"
 	if !strings.Contains(string(data), excludes) {
 		if err := os.WriteFile(exclude, append(data, []byte("\n"+excludes+"\n")...), 0600); err != nil {
 			return err
@@ -254,7 +254,7 @@ func (s *Store) importSkill(name, sourcePath string, replaceWithSymlink, overwri
 		return errors.Join(err, os.RemoveAll(tmp))
 	}
 	journal := mutationJournal{Head: head, Key: name, Stage: filepath.Base(tmp), WasExisting: hasDestination}
-	if err := s.writeMetadata(journalFile, journal); err != nil {
+	if err := s.beginMutation(&journal); err != nil {
 		return errors.Join(err, os.RemoveAll(tmp))
 	}
 	rollback := func(cause error) error { return errors.Join(cause, s.recoverMutation()) }
@@ -266,7 +266,6 @@ func (s *Store) importSkill(name, sourcePath string, replaceWithSymlink, overwri
 	if err := os.Rename(staged, destination); err != nil {
 		return rollback(err)
 	}
-	var finishSource func(bool) error
 	if replaceWithSymlink {
 		target := destination
 		if !info.IsDir() {
@@ -284,7 +283,7 @@ func (s *Store) importSkill(name, sourcePath string, replaceWithSymlink, overwri
 			defer scope.Close()
 			sourceRel = filepath.Base(sourcePath)
 		}
-		finishSource, err = stageSourceLink(scope, sourceRel, target, func(stage string) error {
+		err = stageSourceLink(scope, sourceRel, target, func(stage string) error {
 			journal.SourceRoot, journal.Source, journal.SourceStage = scope.Name(), sourceRel, stage
 			return s.writeMetadata(journalFile, journal)
 		})
@@ -292,18 +291,10 @@ func (s *Store) importSkill(name, sourcePath string, replaceWithSymlink, overwri
 			return rollback(err)
 		}
 	}
-	if err := s.commitSkill(name, msg); err != nil {
+	if err := s.commitMutation(journal, msg); err != nil {
 		return rollback(err)
 	}
-	if finishSource != nil {
-		if err = s.setLink(filepath.Join(scope.Name(), sourceRel), name); err != nil {
-			return err
-		}
-		if err = finishSource(true); err != nil {
-			return err
-		}
-	}
-	return errors.Join(os.RemoveAll(tmp), s.clearJournal())
+	return s.recoverMutation()
 }
 
 func containsPath(parent, child string) bool {
@@ -498,7 +489,7 @@ func (s *Store) unshareLink(skillName, leaf, targetDir string, boundary ...strin
 	if info.Mode()&os.ModeSymlink == 0 {
 		return fmt.Errorf("cannot unshare skill: %s is not a symlink", target)
 	}
-	key, _, err := s.linkKey(root, target)
+	key, raw, err := s.linkKey(root, target)
 	if err != nil {
 		return err
 	}
@@ -508,7 +499,10 @@ func (s *Store) unshareLink(skillName, leaf, targetDir string, boundary ...strin
 	if err := scopedRemoveLink(root, target); err != nil {
 		return err
 	}
-	return s.setLink(filepath.Join(root.Name(), target), "")
+	if err := s.setLink(filepath.Join(root.Name(), target), ""); err != nil {
+		return errors.Join(err, scopedSymlink(root, raw, target))
+	}
+	return nil
 }
 
 func (s *Store) UpdateSkill(skillName, message string) error {
@@ -528,14 +522,31 @@ func (s *Store) updateSkill(skillName, message string) error {
 	return s.commitSkill(skillName, message)
 }
 
-func (s *Store) commitSkill(skillName, message string, others ...string) error {
-	paths := append([]string{skillName}, others...)
+func (s *Store) commitSkill(skillName, message string) error {
+	return s.commitPaths(message, "", []string{skillName})
+}
+
+func (s *Store) commitMutation(j mutationJournal, message string) error {
+	paths := []string{j.Key}
+	if j.Next != "" {
+		paths = append(paths, j.Next)
+	}
+	return s.commitPaths(message, j.OpID, paths)
+}
+
+func (s *Store) commitPaths(message, opID string, paths []string) error {
 	if _, err := s.git(append([]string{"add", "-f", "-A", "--"}, paths...)...); err != nil {
 		return err
 	}
 	status, err := s.git(append([]string{"status", "--porcelain", "--"}, paths...)...)
-	if err != nil || status == "" {
+	if err != nil {
 		return err
+	}
+	if status == "" {
+		if opID != "" {
+			return errors.New("journaled operation produced no changes to snapshot")
+		}
+		return nil
 	}
 	entries, err := s.git(append([]string{"ls-files", "--stage", "-z", "--"}, paths...)...)
 	if err != nil {
@@ -555,7 +566,11 @@ func (s *Store) commitSkill(skillName, message string, others ...string) error {
 			return fmt.Errorf("snapshot does not preserve the bytes of %s", path)
 		}
 	}
-	_, err = s.git(append([]string{"commit", "--only", "-m", message, "--"}, paths...)...)
+	args := []string{"commit", "--only", "-m", message}
+	if opID != "" {
+		args = append(args, "--trailer", operationTrailer+opID)
+	}
+	_, err = s.git(append(append(args, "--"), paths...)...)
 	return err
 }
 
@@ -587,8 +602,12 @@ func (s *Store) HistoryContext(ctx context.Context, skillName string) ([]Version
 		if err != nil {
 			return nil, err
 		}
+		message := strings.TrimSpace(fields[i+3])
+		if body, trailer, ok := strings.Cut(message, "\n\n"+operationTrailer); ok && len(trailer) == 32 {
+			message = body
+		}
 		versions = append(versions, Version{
-			Hash: fields[i], ShortHash: fields[i+1], Date: date, Message: strings.TrimSpace(fields[i+3]),
+			Hash: fields[i], ShortHash: fields[i+1], Date: date, Message: message,
 		})
 	}
 	return versions, nil

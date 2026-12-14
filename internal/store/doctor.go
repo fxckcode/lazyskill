@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 
@@ -17,12 +18,28 @@ type DoctorIssue struct {
 	Detail string `json:"detail"`
 }
 
+func (s *Store) MetadataIssues() []DoctorIssue {
+	issues := []DoctorIssue{}
+	if _, err := s.readLinks(); err != nil {
+		issues = append(issues, DoctorIssue{Kind: "registry", Path: filepath.Join(s.Path, registryFile), Detail: err.Error() + "; run doctor --fix"})
+	}
+	path := filepath.Join(s.Path, journalFile)
+	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+		detail := "Interrupted operation pending recovery; run doctor --fix"
+		if err != nil {
+			detail = err.Error()
+		}
+		issues = append(issues, DoctorIssue{Kind: "recovery", Path: path, Detail: detail})
+	}
+	return issues
+}
+
 func (s *Store) Doctor(home, project string) ([]DoctorIssue, error) {
 	return s.DoctorContext(context.Background(), home, project)
 }
 
 func (s *Store) DoctorContext(ctx context.Context, home, project string) ([]DoctorIssue, error) {
-	issues := []DoctorIssue{}
+	issues := s.MetadataIssues()
 	ready, err := s.initialized()
 	if err != nil {
 		return nil, err
@@ -64,7 +81,25 @@ func (s *Store) DoctorContext(ctx context.Context, home, project string) ([]Doct
 
 func (s *Store) Repair(home, project string) (fixed []DoctorIssue, err error) {
 	fixed = []DoctorIssue{}
-	err = s.lock(func() error {
+	err = s.withLock(func() error {
+		if _, err := s.readLinks(); errors.Is(err, errCorruptRegistry) {
+			if err := s.resetCorruptRegistry(); err != nil {
+				return err
+			}
+			fixed = append(fixed, DoctorIssue{Kind: "registry", Path: filepath.Join(s.Path, registryFile), Detail: "Reset corrupt registry; original saved to " + registryBackup})
+		} else if err != nil {
+			return err
+		}
+		journal := filepath.Join(s.Path, journalFile)
+		if _, err := os.Lstat(journal); !errors.Is(err, os.ErrNotExist) {
+			if err != nil {
+				return err
+			}
+			if err := s.recoverMutation(); err != nil {
+				return fmt.Errorf("pending recovery at %s: %w", journal, err)
+			}
+			fixed = append(fixed, DoctorIssue{Kind: "recovery", Path: journal, Detail: "Recovered interrupted store operation"})
+		}
 		issues, err := s.Doctor(home, project)
 		if err != nil {
 			return err

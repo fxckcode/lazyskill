@@ -142,9 +142,7 @@ func box(title string, lines []string, width, height int, active bool) string {
 	}
 	inner := width - 4
 	body := []string{heading.Render(clip(title, inner))}
-	for _, line := range lines[:min(len(lines), max(0, height-3))] {
-		body = append(body, line)
-	}
+	body = append(body, lines[:min(len(lines), max(0, height-3))]...)
 	return lipgloss.NewStyle().
 		Border(border).BorderForeground(color).Padding(0, 1).
 		Width(width - 2).Height(height - 2).Render(strings.Join(body, "\n"))

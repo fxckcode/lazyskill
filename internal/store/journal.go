@@ -1,6 +1,8 @@
 package store
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,14 +12,68 @@ import (
 )
 
 const journalFile = ".lazyskill-journal.json"
+const operationTrailer = "Lazyskill-Op: "
 
 type mutationJournal struct {
-	Head, Key, Stage, Next          string
+	Head, OpID, Key, Stage, Next    string
 	SourceRoot, Source, SourceStage string
 	Links                           map[string]string
 	WasExisting                     bool
+	RolledBack                      bool
 	Manifest                        []byte
 	ManifestMode                    os.FileMode
+}
+
+func (s *Store) beginMutation(j *mutationJournal) error {
+	id := make([]byte, 16)
+	if _, err := rand.Read(id); err != nil {
+		return err
+	}
+	j.OpID = hex.EncodeToString(id)
+	return s.writeMetadata(journalFile, j)
+}
+
+func (s *Store) mutationCommitted(j mutationJournal) (bool, error) {
+	head, err := s.revision("HEAD")
+	if err != nil {
+		return false, err
+	}
+	base, err := s.revision(strings.TrimSpace(j.Head))
+	if err != nil {
+		return false, err
+	}
+	if base == head {
+		return false, nil
+	}
+	if id, err := hex.DecodeString(j.OpID); err != nil || len(id) != 16 {
+		return false, errors.New("the journal has no valid operation ID and Git HEAD changed")
+	}
+	if _, err := s.git("merge-base", "--is-ancestor", base, head); err != nil {
+		return false, fmt.Errorf("journal HEAD is no longer an ancestor of the current HEAD: %w", err)
+	}
+	matches, err := s.git("log", "--format=%H", "--grep=^"+operationTrailer+j.OpID+"$", base+".."+head)
+	if err != nil {
+		return false, err
+	}
+	switch len(strings.Fields(matches)) {
+	case 1:
+		return true, nil
+	case 0:
+		keys := []string{j.Key}
+		if j.Next != "" {
+			keys = append(keys, j.Next)
+		}
+		changes, err := s.git(append([]string{"diff", "--name-only", base, head, "--"}, keys...)...)
+		if err != nil {
+			return false, err
+		}
+		if changes != "" {
+			return false, errors.New("another Git commit changed the interrupted operation's paths")
+		}
+		return false, nil
+	default:
+		return false, errors.New("more than one Git commit matches the interrupted operation")
+	}
 }
 
 func (s *Store) clearJournal() error {
@@ -51,33 +107,82 @@ func (s *Store) recoverMutation() error {
 		return err
 	}
 	defer root.Close()
-	head, err := s.git("rev-parse", "HEAD")
-	if err != nil {
-		return err
+	if j.RolledBack {
+		return s.cleanMutation(root, j.Stage)
 	}
-	committed := strings.TrimSpace(j.Head) != strings.TrimSpace(head)
+	committed, err := s.mutationCommitted(j)
+	if err != nil {
+		return fmt.Errorf("cannot verify interrupted operation for %s; recovery files preserved: %w", j.Key, err)
+	}
 	importing := strings.HasPrefix(j.Stage, ".import-")
 	move := j.Next
 	if j.Stage != "" && !importing {
 		move = filepath.Join(j.Stage, j.Key)
 	}
-	if !committed {
+	if committed {
+		key := j.Key
+		if j.Next != "" {
+			key = j.Next
+		}
+		exists, err := pathExists(root, key)
+		if err != nil {
+			return err
+		}
+		if deleting := j.Stage != "" && !importing; exists == deleting {
+			return fmt.Errorf("unexpected filesystem state for committed operation on %s; recovery files preserved", key)
+		}
+	} else {
 		if importing {
 			backup := filepath.Join(j.Stage, "backup")
-			if _, err := root.Lstat(backup); err == nil {
-				if err := root.RemoveAll(j.Key); err != nil {
-					return err
+			staged := filepath.Join(j.Stage, "skill")
+			stagedExists, err := pathExists(root, staged)
+			if err != nil {
+				return err
+			}
+			destExists, err := pathExists(root, j.Key)
+			if err != nil {
+				return err
+			}
+			backupExists, err := pathExists(root, backup)
+			if err != nil {
+				return err
+			}
+			switch {
+			case backupExists:
+				if destExists && stagedExists {
+					return fmt.Errorf("ambiguous recovery for %s: destination, backup and staged copy all exist", j.Key)
+				}
+				if destExists {
+					if err := root.Rename(j.Key, staged); err != nil {
+						return err
+					}
 				}
 				if err := root.Rename(backup, j.Key); err != nil {
 					return err
 				}
-			} else if _, stagedErr := root.Lstat(filepath.Join(j.Stage, "skill")); !j.WasExisting && errors.Is(err, os.ErrNotExist) && errors.Is(stagedErr, os.ErrNotExist) {
-				if err := root.RemoveAll(j.Key); err != nil {
+			case j.WasExisting && (!stagedExists || !destExists):
+				return fmt.Errorf("ambiguous recovery for %s: expected backup at %s; files preserved", j.Key, backup)
+			case !j.WasExisting && destExists:
+				if stagedExists {
+					return fmt.Errorf("ambiguous recovery for %s: destination and staged copy both exist", j.Key)
+				}
+				if err := root.Rename(j.Key, staged); err != nil {
 					return err
 				}
 			}
 		} else if move != "" {
-			if _, err := root.Lstat(move); err == nil {
+			moved, err := pathExists(root, move)
+			if err != nil {
+				return err
+			}
+			original, err := pathExists(root, j.Key)
+			if err != nil {
+				return err
+			}
+			if original == moved {
+				return fmt.Errorf("ambiguous recovery for %s: expected exactly one of %s and %s; files preserved", j.Key, j.Key, move)
+			}
+			if moved {
 				if err := root.Rename(move, j.Key); err != nil {
 					return err
 				}
@@ -100,24 +205,37 @@ func (s *Store) recoverMutation() error {
 		}
 		defer source.Close()
 		backup := filepath.Join(j.SourceStage, "backup")
-		if _, err := source.Lstat(backup); err == nil {
-			if committed {
-				if err := s.setLink(filepath.Join(source.Name(), j.Source), j.Key); err != nil {
+		if committed {
+			key, _, err := s.linkKey(source, j.Source)
+			if err != nil || key != j.Key {
+				return fmt.Errorf("source link changed; recovery files preserved at %s", filepath.Join(j.SourceRoot, j.SourceStage))
+			}
+			if err := s.setLink(filepath.Join(source.Name(), j.Source), j.Key); err != nil {
+				return err
+			}
+		} else if exists, err := pathExists(source, backup); err != nil {
+			return err
+		} else if exists {
+			if _, err := source.Lstat(j.Source); err == nil {
+				key, _, err := s.linkKey(source, j.Source)
+				if err != nil || key != j.Key {
+					return fmt.Errorf("source changed; original remains at %s", filepath.Join(j.SourceRoot, backup))
+				}
+				if err := scopedRemoveLink(source, j.Source); err != nil {
 					return err
 				}
-			} else {
-				if _, err := source.Lstat(j.Source); err == nil {
-					key, _, err := s.linkKey(source, j.Source)
-					if err != nil || key != j.Key {
-						return fmt.Errorf("source changed; original remains at %s", filepath.Join(j.SourceRoot, backup))
-					}
-					if err := scopedRemoveLink(source, j.Source); err != nil {
-						return err
-					}
-				}
-				if err := source.Rename(backup, j.Source); err != nil {
-					return err
-				}
+			}
+			if err := source.Rename(backup, j.Source); err != nil {
+				return err
+			}
+		} else {
+			exists, err := pathExists(source, j.Source)
+			if err != nil {
+				return err
+			}
+			key, _, _ := s.linkKey(source, j.Source)
+			if !exists || key == j.Key {
+				return fmt.Errorf("ambiguous source recovery: expected backup at %s; files preserved", filepath.Join(j.SourceRoot, backup))
 			}
 		}
 		if err := source.RemoveAll(j.SourceStage); err != nil {
@@ -165,11 +283,6 @@ func (s *Store) recoverMutation() error {
 			}
 		}
 	}
-	if j.Stage != "" {
-		if err := root.RemoveAll(j.Stage); err != nil {
-			return err
-		}
-	}
 	if !committed {
 		keys := []string{j.Key}
 		if j.Next != "" {
@@ -178,6 +291,27 @@ func (s *Store) recoverMutation() error {
 		if _, err := s.git(append([]string{"reset", "HEAD", "--"}, keys...)...); err != nil {
 			return err
 		}
+		j.RolledBack = true
+		if err := s.writeMetadata(journalFile, j); err != nil {
+			return err
+		}
+	}
+	return s.cleanMutation(root, j.Stage)
+}
+
+func (s *Store) cleanMutation(root *os.Root, stage string) error {
+	if stage != "" {
+		if err := root.RemoveAll(stage); err != nil {
+			return err
+		}
 	}
 	return s.clearJournal()
+}
+
+func pathExists(root *os.Root, path string) (bool, error) {
+	_, err := root.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	return err == nil, err
 }

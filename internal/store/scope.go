@@ -75,44 +75,26 @@ func agentPath(dir, name string, create bool, boundary []string) (*os.Root, stri
 	return root, name, err
 }
 
-func stageSourceLink(root *os.Root, source, destination string, record func(string) error) (func(bool) error, error) {
+func stageSourceLink(root *os.Root, source, destination string, record func(string) error) error {
 	var suffix [16]byte
 	if _, err := rand.Read(suffix[:]); err != nil {
-		return nil, err
+		return err
 	}
 	tmp := filepath.Join(filepath.Dir(source), ".lazyskill-"+hex.EncodeToString(suffix[:]))
 	if err := record(tmp); err != nil {
-		return nil, err
+		return err
 	}
 	if err := root.Mkdir(tmp, 0700); err != nil {
-		return nil, err
+		return err
 	}
 	link, backup := filepath.Join(tmp, "link"), filepath.Join(tmp, "backup")
 	if err := scopedSymlink(root, destination, link); err != nil {
-		return nil, errors.Join(err, root.RemoveAll(tmp))
+		return errors.Join(err, root.RemoveAll(tmp))
 	}
 	if err := root.Rename(source, backup); err != nil {
-		return nil, errors.Join(err, root.RemoveAll(tmp))
+		return errors.Join(err, root.RemoveAll(tmp))
 	}
-	linked := false
-	finish := func(commit bool) error {
-		if !commit {
-			if linked {
-				if err := scopedRemoveLink(root, source); err != nil {
-					return fmt.Errorf("source backup at %s: %w", filepath.Join(root.Name(), backup), err)
-				}
-			}
-			if err := root.Rename(backup, source); err != nil {
-				return fmt.Errorf("source backup at %s: %w", filepath.Join(root.Name(), backup), err)
-			}
-		}
-		return root.RemoveAll(tmp)
-	}
-	if err := root.Rename(link, source); err != nil {
-		return nil, errors.Join(err, finish(false))
-	}
-	linked = true
-	return finish, nil
+	return root.Rename(link, source)
 }
 
 func scopedPath(boundary, path string) (*os.Root, string, error) {

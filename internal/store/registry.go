@@ -3,6 +3,7 @@ package store
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 
@@ -10,6 +11,9 @@ import (
 )
 
 const registryFile = ".lazyskill-links.json"
+const registryBackup = registryFile + ".bak"
+
+var errCorruptRegistry = errors.New("corrupt link registry")
 
 type linkRegistry map[string]string
 
@@ -19,13 +23,38 @@ func (s *Store) readLinks() (linkRegistry, error) {
 	if errors.Is(err, os.ErrNotExist) {
 		return links, nil
 	}
-	if err == nil {
-		err = json.Unmarshal(data, &links)
+	if err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(data, &links); err != nil {
+		return nil, fmt.Errorf("%w at %s: %w", errCorruptRegistry, filepath.Join(s.Path, registryFile), err)
 	}
 	if links == nil {
-		links = make(linkRegistry)
+		return nil, fmt.Errorf("%w at %s: expected a JSON object", errCorruptRegistry, filepath.Join(s.Path, registryFile))
 	}
-	return links, err
+	for path, key := range links {
+		if !filepath.IsAbs(path) || filepath.Clean(path) != path || filepath.Dir(path) == path || validateName(key) != nil {
+			return nil, fmt.Errorf("%w at %s: invalid entry for %q", errCorruptRegistry, filepath.Join(s.Path, registryFile), path)
+		}
+	}
+	return links, nil
+}
+
+func (s *Store) resetCorruptRegistry() error {
+	data, err := os.ReadFile(filepath.Join(s.Path, registryFile))
+	if err != nil {
+		return err
+	}
+	path := filepath.Join(s.Path, registryBackup)
+	backup, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return fmt.Errorf("cannot back up corrupt registry at %s; move any existing backup aside: %w", path, err)
+	}
+	_, err = backup.Write(data)
+	if err := errors.Join(err, backup.Sync(), backup.Close()); err != nil {
+		return err
+	}
+	return s.writeMetadata(registryFile, linkRegistry{})
 }
 
 func (s *Store) setLink(path, key string) error {

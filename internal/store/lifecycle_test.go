@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -242,6 +243,167 @@ func TestRejectUpstreamSubmoduleBeforeCreatingSkill(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(s.Path, "rejected")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("rejected repository mutated the store: %v", err)
+	}
+}
+
+func TestRecoveryDoesNotMistakeAnotherCommitForItsOwn(t *testing.T) {
+	for _, conflict := range []bool{false, true} {
+		name := "unrelated"
+		if conflict {
+			name = "conflicting"
+		}
+		t.Run(name, func(t *testing.T) {
+			s := New(filepath.Join(t.TempDir(), "store"))
+			if _, err := s.CreateSkill("guide", ""); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(s.Path, "guide", "SKILL.md")
+			original, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			head := gitRun(t, s, "rev-parse", "HEAD")
+			j := mutationJournal{Head: head, Key: "guide", Stage: ".import-interrupted", WasExisting: true}
+			if err := s.beginMutation(&j); err != nil {
+				t.Fatal(err)
+			}
+			backup := filepath.Join(s.Path, j.Stage, "backup", "SKILL.md")
+			writeFile(t, backup, string(original))
+			writeFile(t, path, "interrupted replacement")
+			if conflict {
+				gitRun(t, s, "commit", "-am", "Conflicting manual update")
+			} else {
+				gitRun(t, s, "commit", "--allow-empty", "-m", "Unrelated commit")
+			}
+			_, err = s.CreateSkill("fresh", "")
+			if conflict {
+				if err == nil || !strings.Contains(err.Error(), "recovery files preserved") {
+					t.Fatalf("conflicting commit should block recovery: %v", err)
+				}
+				assertContent(t, path, "interrupted replacement")
+				assertContent(t, backup, string(original))
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			assertContent(t, path, string(original))
+			if _, err := os.Stat(backup); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("rollback did not clean the staging directory: %v", err)
+			}
+		})
+	}
+}
+
+func TestCorruptRegistryBlocksImportAndDoctorCanRecover(t *testing.T) {
+	s := New(filepath.Join(t.TempDir(), "store"))
+	if _, err := s.CreateSkill("existing", ""); err != nil {
+		t.Fatal(err)
+	}
+	source := filepath.Join(t.TempDir(), "guide.md")
+	writeFile(t, source, "untouched")
+	head := gitRun(t, s, "rev-parse", "HEAD")
+	path := filepath.Join(s.Path, registryFile)
+	const corrupt = "{broken"
+	writeFile(t, path, corrupt)
+	if err := s.ImportSkill("guide", source, true); !errors.Is(err, errCorruptRegistry) {
+		t.Fatalf("import returned %v", err)
+	}
+	assertContent(t, source, "untouched")
+	if info, err := os.Lstat(source); err != nil || !info.Mode().IsRegular() {
+		t.Fatalf("source was replaced: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(s.Path, "guide")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("destination changed: %v", err)
+	}
+	if got := gitRun(t, s, "rev-parse", "HEAD"); got != head {
+		t.Fatalf("HEAD changed to %s", got)
+	}
+	j := mutationJournal{Head: head, Key: "staged", Stage: ".import-interrupted"}
+	writeFile(t, filepath.Join(s.Path, j.Stage, "skill", "SKILL.md"), "staged")
+	if err := s.beginMutation(&j); err != nil {
+		t.Fatal(err)
+	}
+	if issues, err := s.Doctor("", ""); err != nil || len(issues) != 2 || issues[0].Kind != "registry" || issues[1].Kind != "recovery" {
+		t.Fatalf("metadata issues: %+v, %v", issues, err)
+	}
+	if fixed, err := s.Repair("", ""); err != nil || len(fixed) != 2 {
+		t.Fatalf("repair = %+v, %v", fixed, err)
+	}
+	assertContent(t, filepath.Join(s.Path, registryBackup), corrupt)
+	assertContent(t, path, "{}\n")
+	if err := s.ImportSkill("guide", source, true); err != nil {
+		t.Fatal(err)
+	}
+	if issues := s.MetadataIssues(); len(issues) != 0 {
+		t.Fatalf("repair left metadata issues: %+v", issues)
+	}
+}
+
+func TestRenameRefusesLinksInMovedProjects(t *testing.T) {
+	root := t.TempDir()
+	s := New(filepath.Join(root, "store"))
+	if _, err := s.CreateSkill("guide", ""); err != nil {
+		t.Fatal(err)
+	}
+	project, moved := filepath.Join(root, "project"), filepath.Join(root, "moved")
+	if err := os.Mkdir(project, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetAgentLinks("guide", "cursor", "project", "", project, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(project, moved); err != nil {
+		t.Fatal(err)
+	}
+	head := gitRun(t, s, "rev-parse", "HEAD")
+	canonical, err := resolvedAbs(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldLink := filepath.Join(canonical, "project", ".cursor", "skills", "guide")
+	if err := s.RenameSkill("guide", "renamed", "", ""); err == nil || !strings.Contains(err.Error(), oldLink) || !strings.Contains(err.Error(), "--force") {
+		t.Fatalf("non-forced rename did not warn: %v", err)
+	}
+	if got := gitRun(t, s, "rev-parse", "HEAD"); got != head {
+		t.Fatalf("refused rename changed HEAD: %s", got)
+	}
+	manifest := filepath.Join(moved, ".cursor", "skills", "guide", "SKILL.md")
+	if _, err := os.Stat(manifest); err != nil {
+		t.Fatalf("refused rename broke the moved link: %v", err)
+	}
+	if err := s.RenameSkillWithOptions("guide", "renamed", "", "", true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(s.Path, "renamed", "SKILL.md")); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRenameLegacyDevinLinkOutsideHomeOnWindows(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("requires Windows APPDATA discovery")
+	}
+	home, roaming := t.TempDir(), t.TempDir()
+	t.Setenv("APPDATA", roaming)
+	s := New(filepath.Join(t.TempDir(), "store"))
+	skill, err := s.CreateSkill("guide", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(roaming, "devin", "skills")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "guide")
+	if err := os.Symlink(skill, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RenameSkill("guide", "renamed", home, ""); err != nil {
+		t.Fatal(err)
+	}
+	if content, err := os.ReadFile(filepath.Join(link, "SKILL.md")); err != nil || !strings.Contains(string(content), "name: renamed") {
+		t.Fatalf("Devin link did not follow rename: %q, %v", content, err)
 	}
 }
 
