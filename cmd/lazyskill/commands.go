@@ -101,10 +101,22 @@ func (o commandOptions) run(command string, args []string, home, project string,
 		if err != nil {
 			return err
 		}
-		if o.json {
-			return encode.Encode(skills)
+		locks := store.LoadLockSnapshot(home, project)
+		if err := printLockWarnings(stderr, locks); err != nil {
+			return err
 		}
-		return printSkills(out, skills)
+		provenance := make([]*store.SkillProvenance, len(skills))
+		for i, skill := range skills {
+			provenance[i] = locks.ProvenanceFor(home, project, skill)
+		}
+		if o.json {
+			reports := make([]skillReport, len(skills))
+			for i, skill := range skills {
+				reports[i] = skillReport{skill, provenance[i]}
+			}
+			return encode.Encode(reports)
+		}
+		return printSkills(out, skills, provenance)
 	case "show", "edit":
 		var skill agents.Skill
 		if filepath.IsAbs(name) || filepath.Base(name) != name {
@@ -121,7 +133,11 @@ func (o commandOptions) run(command string, args []string, home, project string,
 		}
 		if command == "show" {
 			if o.json {
-				return encode.Encode(skill)
+				locks := store.LoadLockSnapshot(home, project)
+				if err := printLockWarnings(stderr, locks); err != nil {
+					return err
+				}
+				return encode.Encode(skillReport{skill, locks.ProvenanceFor(home, project, skill)})
 			}
 			return writeText("content", skill.Content)
 		}
@@ -347,6 +363,23 @@ func (o commandOptions) run(command string, args []string, home, project string,
 		return err
 	}
 	return writeText("result", command+" "+name+": ok")
+}
+
+// skillReport is the JSON form of a skill in list and show.
+type skillReport struct {
+	agents.Skill
+	Provenance *store.SkillProvenance `json:",omitempty"`
+}
+
+func printLockWarnings(stderr io.Writer, locks store.LockSnapshot) error {
+	for _, lockErr := range []error{locks.GlobalErr, locks.LocalErr} {
+		if lockErr != nil {
+			if _, err := fmt.Fprintf(stderr, "lockfile: %v\n", lockErr); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func under(root, path string) bool {

@@ -30,14 +30,17 @@ type Model struct {
 	home, project string
 	store         *store.Store
 
-	detected            []agents.DetectedAgent
-	detect              func(string, string) []agents.DetectedAgent
-	showAllAgents       bool
-	skills              []agents.Skill
-	matches             []int
-	versions            []store.Version
-	upstream            *store.UpstreamStatus
-	updates             map[string]store.UpstreamCheckResult
+	detected      []agents.DetectedAgent
+	detect        func(string, string) []agents.DetectedAgent
+	showAllAgents bool
+	skills        []agents.Skill
+	matches       []int
+	versions      []store.Version
+	upstream      *store.UpstreamStatus
+	updates       map[string]store.UpstreamCheckResult
+	// provenance is keyed by skill identity and filled by scans, because
+	// computing it reads lockfiles and installed files.
+	provenance          map[string]*store.SkillProvenance
 	focus               pane
 	cursor              [paneCount]int
 	scope               string
@@ -178,7 +181,7 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 				m.detected = msg.detected
 				m.selectAgentID(oldID)
-				m.skills, m.dirty = msg.skills, msg.dirty
+				m.skills, m.dirty, m.provenance = msg.skills, msg.dirty, msg.provenance
 				m.selectFiltered(selected)
 				if skill := m.selectedSkill(); !msg.periodic || skill == nil || skill.Identity() != identity {
 					offset, hash = 0, ""
@@ -732,12 +735,13 @@ func (m *Model) selectedVersion() *store.Version {
 type startScan struct{}
 type refreshTick struct{}
 type scanResult struct {
-	id       int
-	periodic bool
-	skills   []agents.Skill
-	detected []agents.DetectedAgent
-	dirty    map[string]bool
-	err      error
+	id         int
+	periodic   bool
+	skills     []agents.Skill
+	detected   []agents.DetectedAgent
+	dirty      map[string]bool
+	provenance map[string]*store.SkillProvenance
+	err        error
 }
 
 type scheduledScan struct{ scanResult }
@@ -768,11 +772,13 @@ func (m *Model) scan(periodic bool) tea.Cmd {
 	}
 	return func() tea.Msg {
 		skills, err := agents.ScanContext(ctx, home, project, storage.Path)
-		result := scanResult{id: id, periodic: periodic, skills: skills, detected: detect(home, project), dirty: make(map[string]bool), err: err}
+		result := scanResult{id: id, periodic: periodic, skills: skills, detected: detect(home, project), dirty: make(map[string]bool), provenance: make(map[string]*store.SkillProvenance, len(skills)), err: err}
+		locks := store.LoadLockSnapshot(home, project)
 		for _, skill := range skills {
 			if ctx.Err() != nil {
 				break
 			}
+			result.provenance[skill.Identity()] = locks.ProvenanceFor(home, project, skill)
 			if skill.InStore {
 				changed, err := storage.IsDirtyContext(ctx, storeKey(&skill))
 				result.dirty[skill.StorePath] = changed

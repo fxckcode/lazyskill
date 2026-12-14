@@ -175,10 +175,11 @@ func flagResult(err error) error {
 	return usageError{err}
 }
 
-func printSkills(out io.Writer, skills []agents.Skill) error {
+// printSkills writes the list table. provenance is parallel to skills.
+func printSkills(out io.Writer, skills []agents.Skill, provenance []*store.SkillProvenance) error {
 	table := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
 	fmt.Fprintln(table, "Name\tStore\tScopes\tAgents")
-	for _, skill := range skills {
+	for i, skill := range skills {
 		inStore := "no"
 		if skill.InStore {
 			inStore = "yes"
@@ -199,15 +200,31 @@ func printSkills(out io.Writer, skills []agents.Skill) error {
 				agentNames = append(agentNames, agent.Name)
 			}
 		}
-		name := strings.Map(func(r rune) rune {
-			if unicode.IsControl(r) {
-				return ' '
-			}
-			return r
-		}, ansi.Strip(skill.Name))
-		fmt.Fprintf(table, "%s\t%s\t%s\t%s\n", name, inStore, joinOrDash(scopeNames), joinOrDash(agentNames))
+		row := []string{singleLine(skill.Name), inStore, joinOrDash(scopeNames), joinOrDash(agentNames)}
+		// Optional notes follow the last column, so the table keeps its shape.
+		var notes []string
+		if version := provenance[i].Version; version != "" {
+			notes = append(notes, "[v"+strings.TrimPrefix(singleLine(version), "v")+"]")
+		}
+		if scope := provenance[i].LockScope; scope != "" {
+			notes = append(notes, "[skills:"+scope+"]")
+		}
+		if len(notes) != 0 {
+			row = append(row, strings.Join(notes, " "))
+		}
+		fmt.Fprintln(table, strings.Join(row, "\t"))
 	}
 	return table.Flush()
+}
+
+// singleLine removes terminal sequences and control characters from file text.
+func singleLine(text string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return ' '
+		}
+		return r
+	}, ansi.Strip(text))
 }
 
 func joinOrDash(names []string) string {

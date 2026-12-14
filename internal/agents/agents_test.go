@@ -200,3 +200,66 @@ func TestLoopAndNestedLinkDoNotHideOtherSkills(t *testing.T) {
 		t.Fatalf("nested directory was treated as a managed link: %+v", inst)
 	}
 }
+
+func TestSkillVersionMetadata(t *testing.T) {
+	tests := []struct {
+		name, frontmatter            string
+		wantName, wantDesc, wantVers string
+	}{
+		{"string", "name: guide\nversion: 1.2.3", "guide", "", "1.2.3"},
+		{"quoted string", "version: \" v2 \"", "guide", "", "v2"},
+		{"integer", "version: 3", "guide", "", "3"},
+		{"float keeps its spelling", "version: 1.0", "guide", "", "1.0"},
+		{"nested metadata", "description: d\nmetadata:\n  version: \"2.0\"", "guide", "d", "2.0"},
+		{"top level wins", "version: 1.0.0\nmetadata:\n  version: 2.0.0", "guide", "", "1.0.0"},
+		{"null top level falls back", "version:\nmetadata:\n  version: 4", "guide", "", "4"},
+		{"alias", "a: &v 5.1\nversion: *v", "guide", "", "5.1"},
+		{"non scalar version", "name: guide\nversion: [1, 2]", "guide", "", ""},
+		{"boolean version", "version: true", "guide", "", ""},
+		{"scalar metadata keeps other fields", "name: guide\ndescription: d\nmetadata: none", "guide", "d", ""},
+		{"no version", "name: guide", "guide", "", ""},
+		{"malformed", "name: [broken\nversion: 1", "guide", "", ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "guide")
+			writeTestSkill(t, filepath.Join(dir, "SKILL.md"), "---\n"+tt.frontmatter+"\n---\n# Body")
+			skill, err := ReadSkillPath(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if skill.Name != tt.wantName || skill.Description != tt.wantDesc || skill.Version != tt.wantVers {
+				t.Fatalf("got name %q, description %q, version %q; want %q, %q, %q",
+					skill.Name, skill.Description, skill.Version, tt.wantName, tt.wantDesc, tt.wantVers)
+			}
+		})
+	}
+}
+
+func TestScanPopulatesVersion(t *testing.T) {
+	home, project, store := t.TempDir(), t.TempDir(), t.TempDir()
+	writeTestSkill(t, filepath.Join(store, "stored", "SKILL.md"), "---\nversion: 1.0.0\n---\n")
+	writeTestSkill(t, filepath.Join(home, ".claude/skills", "local", "SKILL.md"), "---\nmetadata:\n  version: 2\n---\n")
+	skills, err := Scan(home, project, store)
+	if err != nil || len(skills) != 2 {
+		t.Fatalf("scan: %+v, %v", skills, err)
+	}
+	if skills[0].Version != "2" || skills[1].Version != "1.0.0" {
+		t.Fatalf("versions = %q, %q", skills[0].Version, skills[1].Version)
+	}
+}
+
+func TestCanonicalSkillsDir(t *testing.T) {
+	home, project := t.TempDir(), t.TempDir()
+	for _, tt := range []struct{ home, project, scope, want string }{
+		{home, project, Global, filepath.Join(home, ".agents", "skills")},
+		{home, project, Project, filepath.Join(project, ".agents", "skills")},
+		{"", project, Global, ""},
+		{home, "", Project, ""},
+		{home, project, "", ""},
+	} {
+		if got := CanonicalSkillsDir(tt.home, tt.project, tt.scope); got != tt.want {
+			t.Errorf("CanonicalSkillsDir(%q, %q, %q) = %q, want %q", tt.home, tt.project, tt.scope, got, tt.want)
+		}
+	}
+}

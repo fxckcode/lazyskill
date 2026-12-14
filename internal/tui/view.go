@@ -9,6 +9,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 
 	"github.com/fxckcode/lazyskill/internal/agents"
+	"github.com/fxckcode/lazyskill/internal/skillslock"
 	"github.com/fxckcode/lazyskill/internal/store"
 )
 
@@ -438,6 +439,7 @@ func (m *Model) previewLines() []string {
 	} else {
 		lines = append(lines, "", "Store: not imported (i to import)")
 	}
+	lines = append(lines, m.provenanceLines(*skill)...)
 	if len(skill.Installations) == 0 {
 		lines = append(lines, "Installations: none")
 	} else {
@@ -469,6 +471,52 @@ func (m *Model) previewLines() []string {
 		}
 	}
 	return wrap(strings.Join(lines, "\n"), m.layout().right-4)
+}
+
+// provenanceLines renders what the last scan found about the skill. Lockfile
+// values are kept on one line each so that they cannot fake other fields.
+func (m *Model) provenanceLines(skill agents.Skill) []string {
+	provenance := m.provenance[skill.Identity()]
+	if provenance == nil {
+		return nil
+	}
+	var lines []string
+	add := func(label, value string) {
+		if value != "" {
+			lines = append(lines, label+": "+inline(value))
+		}
+	}
+	add("Version", provenance.Version)
+	switch provenance.ManagedBy {
+	case store.ManagedByLazyskill:
+		add("Managed by", "lazyskill store")
+	case store.ManagedBySkillsProject:
+		add("Managed by", "skills CLI (project)")
+	case store.ManagedBySkillsGlobal:
+		add("Managed by", "skills CLI (global)")
+	default:
+		add("Managed by", "local (unmanaged)")
+	}
+	if provenance.LockScope != "" {
+		source := provenance.Source
+		if source != "" && provenance.SourceType != "" {
+			source += " (" + provenance.SourceType + ")"
+		}
+		add("Source", source)
+		add("Ref", provenance.Ref)
+		add("Commit", shortCommit(provenance.Commit))
+		add("Skill path", provenance.SkillPath)
+		if provenance.LockState == skillslock.StateModified {
+			add("Lock state", "modified (differs from skills-lock.json)")
+		} else {
+			add("Lock state", string(provenance.LockState))
+		}
+		if provenance.SourceURL != provenance.Source {
+			add("Source URL", provenance.SourceURL)
+		}
+	}
+	add("Lock warning", provenance.LockWarning)
+	return lines
 }
 
 func (m *Model) scrollPreview(delta int) {

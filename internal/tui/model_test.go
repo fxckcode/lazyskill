@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -1264,5 +1265,69 @@ func TestDoctorDialogShowsIncompleteRegistryGuidance(t *testing.T) {
 	press(m, "D")
 	if m.dialog == nil || !strings.Contains(m.dialog.detail, "Registry verification guide") || !strings.Contains(m.dialog.detail, "[missing]") {
 		t.Fatalf("dialog: %+v", m.dialog)
+	}
+}
+
+func TestInfoTabShowsVersionAndProvenance(t *testing.T) {
+	home, project, storage := newTestPaths(t)
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("XDG_STATE_HOME", "")
+	writeSkill(t, filepath.Join(project, ".agents", "skills", "locked", "SKILL.md"), "---\nname: locked\nversion: 1.2.0\n---\n")
+	writeSkill(t, filepath.Join(home, ".agents", "skills", "shared", "SKILL.md"), "---\nname: shared\n---\n")
+	writeSkill(t, filepath.Join(home, ".claude", "skills", "plain", "SKILL.md"), "# Plain")
+	writeSkill(t, filepath.Join(storage.Path, "stored", "SKILL.md"), "# Stored")
+	projectLock := filepath.Join(project, "skills-lock.json")
+	writeSkill(t, projectLock, `{"version":2,"skills":{"locked":{"source":"acme/skills","sourceType":"github",`+
+		`"sourceUrl":"https://example.test/skills.git","ref":"main","commit":"0123456789abcdef",`+
+		`"skillPath":"skills/locked/SKILL.md","computedHash":"stale"}}}`)
+	writeSkill(t, filepath.Join(home, ".agents", ".skill-lock.json"),
+		`{"version":3,"skills":{"shared":{"source":"acme/shared\nManaged by: forged","sourceType":"github"}}}`)
+
+	m := testModel(home, project, storage)
+	m.Update(tea.WindowSizeMsg{Width: 200, Height: 60})
+	// Rendering must not read lockfiles again.
+	if err := os.Remove(projectLock); err != nil {
+		t.Fatal(err)
+	}
+	m.tabs = 2
+	info := func(name string) []string {
+		t.Helper()
+		for i, index := range m.matches {
+			if m.skills[index].Name == name {
+				m.cursor[skillsPane] = i
+				return m.previewLines()
+			}
+		}
+		t.Fatalf("skill %q not listed", name)
+		return nil
+	}
+	for name, want := range map[string][]string{
+		"locked": {
+			"Version: 1.2.0", "Managed by: skills CLI (project)", "Source: acme/skills (github)", "Ref: main",
+			"Commit: 0123456", "Skill path: skills/locked/SKILL.md",
+			"Lock state: modified (differs from skills-lock.json)", "Source URL: https://example.test/skills.git",
+		},
+		"shared": {"Managed by: skills CLI (global)", "Source: acme/shared Managed by: forged (github)"},
+		"plain":  {"Managed by: local (unmanaged)"},
+		"stored": {"Managed by: lazyskill store"},
+	} {
+		lines := info(name)
+		for _, line := range want {
+			if !slices.Contains(lines, line) {
+				t.Errorf("%s: missing %q in:\n%s", name, line, strings.Join(lines, "\n"))
+			}
+		}
+		if name != "locked" && strings.Contains(strings.Join(lines, "\n"), "Version:") &&
+			!strings.Contains(strings.Join(lines, "\n"), "Local version:") {
+			t.Errorf("%s: unexpected version line", name)
+		}
+	}
+
+	writeSkill(t, projectLock, "{broken")
+	deliver(m, m.refresh()())
+	if lines := strings.Join(info("locked"), "\n"); !strings.Contains(lines, "Lock warning: invalid skills lockfile") ||
+		!strings.Contains(lines, "Managed by: local (unmanaged)") {
+		t.Fatalf("corrupt lockfile:\n%s", lines)
 	}
 }

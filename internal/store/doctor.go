@@ -150,7 +150,7 @@ func (s *Store) DoctorContext(ctx context.Context, home, project string) ([]Doct
 				issue.Kind, issue.Detail = "broken", inst.BrokenReason
 			case counts[skill.Name] > 1:
 				issue.Kind, issue.Detail = "conflicting", "Multiple skills share the same name"
-			case inst.IsSymlink && !inst.PointsToStore:
+			case inst.IsSymlink && !inst.PointsToStore && !linksIntoCanonical(home, project, inst):
 				issue.Kind, issue.Detail = "unmanaged", "Link does not point to a stored skill"
 			default:
 				continue

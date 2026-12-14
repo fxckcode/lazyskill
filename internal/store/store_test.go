@@ -5,12 +5,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"syscall"
 	"testing"
 
 	"github.com/fxckcode/lazyskill/internal/agents"
+	"github.com/fxckcode/lazyskill/internal/skillslock"
 )
 
 func writeFile(t *testing.T, path, content string) {
@@ -567,5 +569,312 @@ func TestInspectRegistryReadOnlyVerification(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(root, ".git")); !os.IsNotExist(err) {
 		t.Fatal("inspection initialized store")
+	}
+}
+
+// isolatedRoots returns a home and a project whose lockfiles cannot come from
+// the machine running the tests.
+func isolatedRoots(t *testing.T) (home, project string) {
+	t.Helper()
+	home, project = t.TempDir(), t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("XDG_STATE_HOME", "")
+	t.Setenv("APPDATA", filepath.Join(home, "roaming"))
+	return home, project
+}
+
+func folderHash(t *testing.T, dir string) string {
+	t.Helper()
+	hash, err := skillslock.ComputeSkillFolderHash(dir, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return hash
+}
+
+func symlinkOrSkip(t *testing.T, target, link string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(link), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, link); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+}
+
+func provenanceOf(t *testing.T, s *Store, home, project, name string) []*SkillProvenance {
+	t.Helper()
+	skills, err := agents.Scan(home, project, s.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap := LoadLockSnapshot(home, project)
+	var found []*SkillProvenance
+	for _, skill := range skills {
+		if skill.Name == name {
+			found = append(found, snap.ProvenanceFor(home, project, skill))
+		}
+	}
+	return found
+}
+
+func onlyProvenance(t *testing.T, s *Store, home, project, name string) SkillProvenance {
+	t.Helper()
+	found := provenanceOf(t, s, home, project, name)
+	if len(found) != 1 || found[0] == nil {
+		t.Fatalf("want exactly one %q skill, got %d", name, len(found))
+	}
+	return *found[0]
+}
+
+func TestProvenanceForProjectLock(t *testing.T) {
+	home, project := isolatedRoots(t)
+	s := New(filepath.Join(t.TempDir(), "store"))
+	canonical := filepath.Join(project, ".agents", "skills", "guide")
+	writeFile(t, filepath.Join(canonical, "SKILL.md"), "---\nname: guide\n---\n")
+	entry := skillslock.LocalLockEntry{
+		Source: "acme/skills", SourceType: "github", SourceURL: "https://github.com/acme/skills.git",
+		Ref: "v1", Commit: "0123456789abcdef", SkillPath: "skills/guide/SKILL.md", SkillName: "guide",
+		Version: "9.9.9", InstallMode: "symlink", ComputedHash: folderHash(t, canonical),
+	}
+	if err := skillslock.WriteLocalLock(skillslock.LocalLockPath(project), skillslock.LocalLockFile{
+		Skills: map[string]skillslock.LocalLockEntry{"guide": entry},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	got := onlyProvenance(t, s, home, project, "guide")
+	want := SkillProvenance{
+		ManagedBy: ManagedBySkillsProject, LockScope: agents.Project,
+		Source: entry.Source, SourceType: entry.SourceType, SourceURL: entry.SourceURL,
+		Ref: entry.Ref, Commit: entry.Commit, SkillPath: entry.SkillPath, SkillName: entry.SkillName,
+		Version: "9.9.9", ComputedHash: entry.ComputedHash, InstallMode: "symlink",
+		LockState: skillslock.StateTracked,
+	}
+	if got != want {
+		t.Fatalf("provenance = %+v\nwant %+v", got, want)
+	}
+
+	writeFile(t, filepath.Join(canonical, "SKILL.md"), "---\nname: guide\nversion: 1.5\n---\nedited\n")
+	got = onlyProvenance(t, s, home, project, "guide")
+	if got.LockState != skillslock.StateModified || got.Version != "1.5" {
+		t.Fatalf("after edit: state %q, version %q", got.LockState, got.Version)
+	}
+
+	// An unrelated copy that only shares the name is not the locked skill.
+	writeFile(t, filepath.Join(project, ".claude", "skills", "guide", "SKILL.md"), "---\nname: guide\n---\nother\n")
+	managed := map[string]int{}
+	for _, provenance := range provenanceOf(t, s, home, project, "guide") {
+		managed[provenance.ManagedBy]++
+	}
+	if managed[ManagedBySkillsProject] != 1 || managed[ManagedByLocal] != 1 {
+		t.Fatalf("managed by = %v", managed)
+	}
+
+	for path, wantManagedBy := range map[string]string{
+		canonical: ManagedBySkillsProject,
+		filepath.Join(project, ".claude", "skills", "guide"): ManagedByLocal,
+	} {
+		skill, err := agents.ReadSkillPath(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := LoadLockSnapshot(home, project).ProvenanceFor(home, project, skill); got.ManagedBy != wantManagedBy {
+			t.Errorf("explicit path %s: managed by %q, want %q", path, got.ManagedBy, wantManagedBy)
+		}
+	}
+}
+
+func TestProvenanceForCopyInstallAndScopes(t *testing.T) {
+	home, project := isolatedRoots(t)
+	s := New(filepath.Join(t.TempDir(), "store"))
+	// Copy installs have no canonical directory.
+	copied := filepath.Join(project, ".claude", "skills", "copied-skill")
+	writeFile(t, filepath.Join(copied, "SKILL.md"), "---\nname: Copied Skill\n---\n")
+	writeFile(t, filepath.Join(home, ".agents", "skills", "deploy", "SKILL.md"), "---\nname: deploy\n---\n")
+	writeFile(t, filepath.Join(home, ".claude", "skills", "plain", "SKILL.md"), "# Plain")
+	if err := skillslock.WriteLocalLock(skillslock.LocalLockPath(project), skillslock.LocalLockFile{
+		Skills: map[string]skillslock.LocalLockEntry{
+			"copied-skill": {Source: "acme/skills", SourceType: "github", ComputedHash: folderHash(t, copied)},
+			// Locked for the project, but "plain" is only installed globally.
+			"plain": {Source: "acme/other", SourceType: "github"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := skillslock.WriteGlobalLock(skillslock.GlobalLockPath(home), skillslock.GlobalLockFile{
+		Skills: map[string]skillslock.GlobalLockEntry{"deploy": {
+			Source: "acme/deploy", SourceType: "github", SourceURL: "https://example.test/deploy.git",
+			SkillFolderHash: "tree-sha", SkillPath: "deploy/SKILL.md",
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := onlyProvenance(t, s, home, project, "Copied Skill"); got.ManagedBy != ManagedBySkillsProject ||
+		got.LockState != skillslock.StateTracked {
+		t.Fatalf("copy install: %+v", got)
+	}
+	got := onlyProvenance(t, s, home, project, "deploy")
+	if got.ManagedBy != ManagedBySkillsGlobal || got.LockScope != agents.Global || got.FolderHash != "tree-sha" ||
+		got.Source != "acme/deploy" || got.LockState != "" {
+		t.Fatalf("global: %+v", got)
+	}
+	if got := onlyProvenance(t, s, home, project, "plain"); got != (SkillProvenance{ManagedBy: ManagedByLocal}) {
+		t.Fatalf("global skill took project lock metadata: %+v", got)
+	}
+}
+
+func TestProvenanceForStoredSkillKeepsLockMetadata(t *testing.T) {
+	home, project := isolatedRoots(t)
+	s := New(filepath.Join(t.TempDir(), "store"))
+	writeFile(t, filepath.Join(s.Path, "guide", "SKILL.md"), "---\nname: guide\nversion: 2.0\n---\n")
+	writeFile(t, filepath.Join(s.Path, "idle", "SKILL.md"), "# Idle")
+	symlinkOrSkip(t, filepath.Join(s.Path, "guide"), filepath.Join(project, ".agents", "skills", "guide"))
+	lock := skillslock.LocalLockFile{Skills: map[string]skillslock.LocalLockEntry{
+		"guide": {Source: "acme/skills", SourceType: "github", ComputedHash: folderHash(t, filepath.Join(s.Path, "guide"))},
+		"idle":  {Source: "acme/idle", SourceType: "github"},
+	}}
+	if err := skillslock.WriteLocalLock(skillslock.LocalLockPath(project), lock); err != nil {
+		t.Fatal(err)
+	}
+	got := onlyProvenance(t, s, home, project, "guide")
+	if got.ManagedBy != ManagedByLazyskill || got.Source != "acme/skills" || got.Version != "2.0" ||
+		got.LockState != skillslock.StateTracked {
+		t.Fatalf("stored skill: %+v", got)
+	}
+	if got := onlyProvenance(t, s, home, project, "idle"); got != (SkillProvenance{ManagedBy: ManagedByLazyskill}) {
+		t.Fatalf("uninstalled stored skill: %+v", got)
+	}
+}
+
+func TestProvenanceWarnsAboutUnreadableLockfiles(t *testing.T) {
+	home, project := isolatedRoots(t)
+	s := New(filepath.Join(t.TempDir(), "store"))
+	writeFile(t, filepath.Join(project, ".agents", "skills", "local", "SKILL.md"), "# Local")
+	writeFile(t, filepath.Join(home, ".claude", "skills", "global", "SKILL.md"), "# Global")
+	writeFile(t, skillslock.LocalLockPath(project), "{broken")
+	writeFile(t, skillslock.GlobalLockPath(home), "[]")
+
+	snap := LoadLockSnapshot(home, project)
+	if !errors.Is(snap.LocalErr, skillslock.ErrInvalidLock) || !errors.Is(snap.GlobalErr, skillslock.ErrInvalidLock) {
+		t.Fatalf("errors = %v, %v", snap.GlobalErr, snap.LocalErr)
+	}
+	if got := onlyProvenance(t, s, home, project, "local"); got.ManagedBy != ManagedByLocal ||
+		got.LockWarning != snap.LocalErr.Error() {
+		t.Fatalf("project skill: %+v", got)
+	}
+	if got := onlyProvenance(t, s, home, project, "global"); got.LockWarning != snap.GlobalErr.Error() {
+		t.Fatalf("global skill: %+v", got)
+	}
+	assertContent(t, skillslock.LocalLockPath(project), "{broken")
+	assertContent(t, skillslock.GlobalLockPath(home), "[]")
+}
+
+func TestLoadLockSnapshotIsReadOnly(t *testing.T) {
+	home, project := isolatedRoots(t)
+	const legacy = `{"version":1,"skills":{"old":{"source":"a/b","sourceType":"github","computedHash":"x"}}}`
+	writeFile(t, skillslock.LocalLockPath(project), legacy)
+	snap := LoadLockSnapshot(home, project)
+	if snap.GlobalErr != nil || snap.LocalErr != nil || len(snap.Local.Skills) != 1 {
+		t.Fatalf("snapshot = %+v", snap)
+	}
+	assertContent(t, skillslock.LocalLockPath(project), legacy)
+	for dir, want := range map[string]int{home: 0, project: 1} {
+		if entries, err := os.ReadDir(dir); err != nil || len(entries) != want {
+			t.Fatalf("%s: %v, %v", dir, entries, err)
+		}
+	}
+}
+
+func TestDoctorAcceptsLinksIntoCanonicalSkills(t *testing.T) {
+	home, project := isolatedRoots(t)
+	t.Cleanup(SetSymlinkProbe(func() error { return nil }))
+	s := New(filepath.Join(t.TempDir(), "store"))
+	outside := t.TempDir()
+	skill := func(dir, name string) string {
+		writeFile(t, filepath.Join(dir, name, "SKILL.md"), "---\nname: "+name+"\n---\n")
+		return filepath.Join(dir, name)
+	}
+	globalCanonical := filepath.Join(home, ".agents", "skills")
+	projectCanonical := filepath.Join(project, ".agents", "skills")
+	skill(globalCanonical, "global-ok")
+	skill(projectCanonical, "project-ok")
+	writeFile(t, filepath.Join(projectCanonical, "file-ok.md"), "---\nname: file-ok\n---\n")
+
+	valid := []string{
+		filepath.Join(home, ".claude", "skills", "global-ok"),
+		filepath.Join(project, ".claude", "skills", "project-ok"),
+		filepath.Join(project, ".claude", "skills", "file-ok.md"),
+	}
+	symlinkOrSkip(t, filepath.Join("..", "..", ".agents", "skills", "global-ok"), valid[0])
+	symlinkOrSkip(t, filepath.Join(projectCanonical, "project-ok"), valid[1])
+	symlinkOrSkip(t, filepath.Join(projectCanonical, "file-ok.md"), valid[2])
+
+	want := map[string]string{
+		filepath.Join(home, ".cursor", "skills", "elsewhere"):    "unmanaged",
+		filepath.Join(home, ".cursor", "skills", "wrong-scope"):  "unmanaged",
+		filepath.Join(home, ".cursor", "skills", "nested"):       "unmanaged",
+		filepath.Join(project, ".cursor", "skills", "gone"):      "broken",
+		filepath.Join(projectCanonical, "dev-link"):              "unmanaged",
+		filepath.Join(project, ".cursor", "skills", "via-canon"): "unmanaged",
+	}
+	symlinkOrSkip(t, skill(outside, "elsewhere"), filepath.Join(home, ".cursor", "skills", "elsewhere"))
+	symlinkOrSkip(t, skill(projectCanonical, "wrong-scope"), filepath.Join(home, ".cursor", "skills", "wrong-scope"))
+	symlinkOrSkip(t, skill(filepath.Join(globalCanonical, "group"), "nested"), filepath.Join(home, ".cursor", "skills", "nested"))
+	symlinkOrSkip(t, filepath.Join(projectCanonical, "gone"), filepath.Join(project, ".cursor", "skills", "gone"))
+	symlinkOrSkip(t, skill(outside, "dev-link"), filepath.Join(projectCanonical, "dev-link"))
+	symlinkOrSkip(t, filepath.Join(projectCanonical, "dev-link"), filepath.Join(project, ".cursor", "skills", "via-canon"))
+
+	check := func() {
+		t.Helper()
+		issues, err := s.Doctor(home, project)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := map[string]string{}
+		for _, issue := range issues {
+			got[issue.Path] = issue.Kind
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("issues = %v\nwant %v", got, want)
+		}
+	}
+	check()
+	if fixed, err := s.Repair(home, project); err != nil || len(fixed) != 0 {
+		t.Fatalf("repair = %v, %v", fixed, err)
+	}
+	for _, link := range valid {
+		if info, err := os.Lstat(link); err != nil || info.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("repair changed %s: %v", link, err)
+		}
+	}
+	check()
+}
+
+func TestDoctorFollowsJunctionsToCanonicalSkills(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("junctions are Windows only")
+	}
+	home, project := isolatedRoots(t)
+	t.Cleanup(SetSymlinkProbe(func() error { return nil }))
+	s := New(filepath.Join(t.TempDir(), "store"))
+	outside := t.TempDir()
+	writeFile(t, filepath.Join(outside, "away", "SKILL.md"), "---\nname: away\n---\n")
+	canonical := filepath.Join(project, ".agents", "skills")
+	if err := os.MkdirAll(canonical, 0755); err != nil {
+		t.Fatal(err)
+	}
+	// The canonical entry is a junction that leaves the canonical directory.
+	junction := filepath.Join(canonical, "away")
+	if out, err := exec.Command("cmd", "/c", "mklink", "/J", junction, filepath.Join(outside, "away")).CombinedOutput(); err != nil {
+		t.Skipf("junctions unavailable: %v: %s", err, out)
+	}
+	link := filepath.Join(project, ".claude", "skills", "away")
+	symlinkOrSkip(t, junction, link)
+	issues, err := s.Doctor(home, project)
+	if err != nil || len(issues) != 1 || issues[0].Path != link || issues[0].Kind != "unmanaged" {
+		t.Fatalf("doctor = %+v, %v", issues, err)
 	}
 }

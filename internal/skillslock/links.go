@@ -9,6 +9,12 @@ import (
 
 const maxLinkHops = 255
 
+// ResolveReal returns the absolute path of an existing file with every symlink
+// and Windows junction resolved.
+func ResolveReal(path string) (string, error) {
+	return resolveReal(path)
+}
+
 // resolveReal returns the absolute path of an existing file with every symlink
 // resolved. Unlike filepath.EvalSymlinks it also follows Windows junctions,
 // which the skills CLI uses to link installed skills.

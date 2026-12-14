@@ -724,3 +724,97 @@ func TestDoctorPrintsIncompleteRegistryGuidance(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestListAndShowSurfaceVersionAndProvenance(t *testing.T) {
+	home, project, storePath := t.TempDir(), t.TempDir(), filepath.Join(t.TempDir(), "store")
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("XDG_STATE_HOME", "")
+	write := func(path, content string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	installed := filepath.Join(project, ".agents", "skills", "guide")
+	write(filepath.Join(installed, "SKILL.md"), "---\nname: guide\ndescription: d\nversion: 1.2.0\n---\n")
+	lockPath := filepath.Join(project, "skills-lock.json")
+	lock := `{"version":2,"skills":{"guide":{"source":"acme/skills","sourceType":"github","computedHash":"stale"}}}`
+	write(lockPath, lock)
+	call := func(args ...string) (string, string) {
+		t.Helper()
+		var out, stderr bytes.Buffer
+		if err := run(append([]string{"--dir", project, "--store", storePath}, args...), &out, &stderr); err != nil {
+			t.Fatalf("%v: %v", args, err)
+		}
+		return out.String(), stderr.String()
+	}
+	type report struct {
+		Name, Description, Content, Version string
+		InStore                             bool
+		Installations                       []struct{ AgentID, Scope, Path string }
+		Provenance                          *store.SkillProvenance
+	}
+	checkReport := func(got report) {
+		t.Helper()
+		if got.Name != "guide" || got.Description != "d" || got.Version != "1.2.0" || got.Content == "" ||
+			len(got.Installations) == 0 || got.Provenance == nil ||
+			got.Provenance.ManagedBy != "skills-project" || got.Provenance.Source != "acme/skills" ||
+			got.Provenance.LockState != "modified" {
+			t.Fatalf("report = %+v, provenance = %+v", got, got.Provenance)
+		}
+	}
+
+	out, _ := call("list", "--json")
+	var listed []report
+	if err := json.Unmarshal([]byte(out), &listed); err != nil || len(listed) != 1 {
+		t.Fatalf("list: %s, %v", out, err)
+	}
+	checkReport(listed[0])
+	if !strings.Contains(out, `"managed_by":"skills-project"`) || !strings.Contains(out, `"lock_state":"modified"`) {
+		t.Fatalf("list keys: %s", out)
+	}
+
+	for _, query := range []string{"guide", installed} {
+		out, _ = call("show", query, "--json")
+		var shown report
+		if err := json.Unmarshal([]byte(out), &shown); err != nil {
+			t.Fatalf("show: %s, %v", out, err)
+		}
+		if query == installed {
+			if shown.Version != "1.2.0" || shown.Provenance == nil || shown.Provenance.ManagedBy != "skills-project" {
+				t.Fatalf("show by path: %s", out)
+			}
+		} else {
+			checkReport(shown)
+		}
+	}
+
+	out, _ = call("list")
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	if len(lines) != 2 || strings.Join(strings.Fields(lines[0]), " ") != "Name Store Scopes Agents" ||
+		strings.Join(strings.Fields(lines[1]), " ") != "guide no project Codex, .agents, Antigravity [v1.2.0] [skills:project]" {
+		t.Fatalf("list text:\n%s", out)
+	}
+	if data, err := os.ReadFile(lockPath); err != nil || string(data) != lock {
+		t.Fatalf("lockfile changed: %s, %v", data, err)
+	}
+
+	write(lockPath, "{broken")
+	out, stderr := call("list")
+	if !strings.Contains(out, "[v1.2.0]") || strings.Contains(out, "[skills:") || !strings.Contains(stderr, "invalid skills lockfile") {
+		t.Fatalf("corrupt lock list: stdout=%q stderr=%q", out, stderr)
+	}
+	for _, args := range [][]string{{"list", "--json"}, {"show", "guide", "--json"}} {
+		out, stderr = call(args...)
+		if !strings.Contains(out, `"lock_warning":"invalid skills lockfile`) || !strings.Contains(stderr, "invalid skills lockfile") {
+			t.Fatalf("%v: stdout=%q stderr=%q", args, out, stderr)
+		}
+	}
+	if _, err := os.Stat(storePath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("store created by read-only commands: %v", err)
+	}
+}
