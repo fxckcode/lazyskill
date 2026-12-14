@@ -104,3 +104,33 @@ func TestLifecycleCLIJSON(t *testing.T) {
 		t.Fatalf("expected usage error for invalid flag, got %v", err)
 	}
 }
+
+func TestShowBySecondInstallationPath(t *testing.T) {
+	home, project := t.TempDir(), t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	first := filepath.Join(home, ".claude", "skills", "guide.md")
+	second := filepath.Join(project, ".cursor", "skills", "guide.md")
+	for _, path := range []string{first, second} {
+		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("same content"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var out bytes.Buffer
+	if err := run([]string{"--dir", project, "show", second}, &out, io.Discard); err != nil || out.String() != "same content\n" {
+		t.Fatalf("show by second installation = %q, %v", out.String(), err)
+	}
+}
+
+func TestTrailingValueFlagRequiresArgument(t *testing.T) {
+	for _, args := range [][]string{{"list", "--dir"}, {"list", "--dir", "--"}} {
+		var usage usageError
+		err := run(args, io.Discard, io.Discard)
+		if !errors.As(err, &usage) || !strings.Contains(err.Error(), "flag needs an argument: -dir") {
+			t.Fatalf("%v = %v; expected missing argument usage error", args, err)
+		}
+	}
+}

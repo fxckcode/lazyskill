@@ -67,6 +67,10 @@ func agentPath(dir, name string, create bool, boundary []string) (*os.Root, stri
 			return nil, "", err
 		}
 	}
+	dir, err := resolvedAbs(dir)
+	if err != nil {
+		return nil, "", err
+	}
 	root, err := os.OpenRoot(dir)
 	return root, name, err
 }
@@ -81,7 +85,7 @@ func stageSourceLink(root *os.Root, source, destination string) (func(bool) erro
 		return nil, err
 	}
 	link, backup := filepath.Join(tmp, "link"), filepath.Join(tmp, "backup")
-	if err := root.Symlink(destination, link); err != nil {
+	if err := scopedSymlink(root, destination, link); err != nil {
 		return nil, errors.Join(err, root.RemoveAll(tmp))
 	}
 	if err := root.Rename(source, backup); err != nil {
@@ -91,7 +95,7 @@ func stageSourceLink(root *os.Root, source, destination string) (func(bool) erro
 	finish := func(commit bool) error {
 		if !commit {
 			if linked {
-				if err := root.Remove(source); err != nil {
+				if err := scopedRemoveLink(root, source); err != nil {
 					return fmt.Errorf("source backup at %s: %w", filepath.Join(root.Name(), backup), err)
 				}
 			}

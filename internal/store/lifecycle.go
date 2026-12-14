@@ -181,17 +181,17 @@ func (s *Store) changeKey(old, next, home, project string) error {
 			result := errors.Join(cause, os.Rename(target, source))
 			for _, link := range links[:changed] {
 				if next != "" {
-					if err := link.root.Remove(link.path); err != nil && !errors.Is(err, os.ErrNotExist) {
+					if err := scopedRemoveLink(link.root, link.path); err != nil && !errors.Is(err, os.ErrNotExist) {
 						result = errors.Join(result, err)
 					}
 				}
-				result = errors.Join(result, link.root.Symlink(link.oldTarget, link.path))
+				result = errors.Join(result, scopedSymlink(link.root, link.oldTarget, link.path))
 			}
 			_, err := s.git(append([]string{"reset", "HEAD", "--", old}, keys...)...)
 			return errors.Join(result, err)
 		}
 		for _, link := range links {
-			if err := link.root.Remove(link.path); err != nil {
+			if err := scopedRemoveLink(link.root, link.path); err != nil {
 				return rollback(err)
 			}
 			changed++
@@ -203,7 +203,7 @@ func (s *Store) changeKey(old, next, home, project string) error {
 				if link.manifest {
 					newTarget = filepath.Join(newTarget, "SKILL.md")
 				}
-				if err := link.root.Symlink(newTarget, link.path); err != nil {
+				if err := scopedSymlink(link.root, newTarget, link.path); err != nil {
 					return rollback(err)
 				}
 			}

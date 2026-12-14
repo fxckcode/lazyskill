@@ -245,7 +245,11 @@ func (s *Store) importSkill(name, sourcePath string, replaceWithSymlink, overwri
 			target = filepath.Join(destination, "SKILL.md")
 		}
 		if scope == nil {
-			scope, err = os.OpenRoot(filepath.Dir(sourcePath))
+			parent, resolveErr := resolvedAbs(filepath.Dir(sourcePath))
+			if resolveErr != nil {
+				return rollback(resolveErr)
+			}
+			scope, err = os.OpenRoot(parent)
 			if err != nil {
 				return rollback(err)
 			}
@@ -405,7 +409,7 @@ func (s *Store) share(skillName, targetDir string, boundary ...string) error {
 		return err
 	}
 	defer root.Close()
-	if err := root.Symlink(source, target); err != nil {
+	if err := scopedSymlink(root, source, target); err != nil {
 		if !errors.Is(err, os.ErrExist) {
 			return err
 		}
@@ -450,7 +454,7 @@ func (s *Store) unshare(skillName, targetDir string, boundary ...string) error {
 	if info.Mode()&os.ModeSymlink == 0 {
 		return fmt.Errorf("cannot unshare skill: %s is not a symlink", target)
 	}
-	return root.Remove(target)
+	return scopedRemoveLink(root, target)
 }
 
 func (s *Store) UpdateSkill(skillName, message string) error {

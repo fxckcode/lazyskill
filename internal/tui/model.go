@@ -14,6 +14,8 @@ import (
 
 type pane int
 
+const operationInProgress = "Operation in progress, please wait..."
+
 const (
 	skillsPane pane = iota
 	agentsPane
@@ -69,17 +71,35 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.setStatus("Scan failed", msg.err)
 			} else {
 				selected := m.selectedSkill()
+				offset, hash := m.previewOffset, ""
+				if version := m.selectedVersion(); version != nil {
+					hash = version.Hash
+				}
+				identity := ""
+				if selected != nil {
+					identity = selected.Identity()
+				}
 				if m.selectNext != "" {
 					selected = &agents.Skill{InStore: true, StorePath: m.selectNext}
 					m.selectNext = ""
 				}
 				m.skills, m.dirty = msg.skills, msg.dirty
 				m.applyFilter(selected)
+				if skill := m.selectedSkill(); msg.periodic && skill != nil && skill.Identity() == identity {
+					for i, version := range m.versions {
+						if version.Hash == hash {
+							m.cursor[versionsPane] = i
+							m.loadDiff()
+							break
+						}
+					}
+					m.previewOffset = min(offset, m.previewLimit())
+				}
 			}
 		}
 	case refreshTick:
 		if m.dialog == nil && !m.help && !m.filter && !m.loading && m.busy == "" {
-			return m, tea.Batch(m.refresh(), tick())
+			return m, tea.Batch(m.scan(true), tick())
 		}
 		return m, tick()
 	case editorResult:
@@ -106,6 +126,10 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.KeyMsg:
 		key := msg.String()
 		if key == "ctrl+c" || (key == "q" && !m.filter && m.dialog == nil) {
+			if m.busy != "" {
+				m.setStatus(operationInProgress, nil)
+				return m, nil
+			}
 			if m.cancel != nil {
 				m.cancel()
 			}
@@ -329,10 +353,11 @@ func (m *Model) selectedVersion() *store.Version {
 
 type refreshTick struct{}
 type scanResult struct {
-	id     int
-	skills []agents.Skill
-	dirty  map[string]bool
-	err    error
+	id       int
+	periodic bool
+	skills   []agents.Skill
+	dirty    map[string]bool
+	err      error
 }
 
 func tick() tea.Cmd {
@@ -340,6 +365,10 @@ func tick() tea.Cmd {
 }
 
 func (m *Model) refresh() tea.Cmd {
+	return m.scan(false)
+}
+
+func (m *Model) scan(periodic bool) tea.Cmd {
 	if m.cancel != nil {
 		m.cancel()
 	}
@@ -350,7 +379,7 @@ func (m *Model) refresh() tea.Cmd {
 	id, home, project, storage := m.scanID, m.home, m.project, m.store
 	return func() tea.Msg {
 		skills, err := agents.ScanContext(ctx, home, project, storage.Path)
-		result := scanResult{id: id, skills: skills, dirty: make(map[string]bool), err: err}
+		result := scanResult{id: id, periodic: periodic, skills: skills, dirty: make(map[string]bool), err: err}
 		for _, skill := range skills {
 			if ctx.Err() != nil {
 				break
@@ -466,6 +495,12 @@ func (m *Model) importSkill() tea.Cmd {
 		return nil
 	}
 	source := skill.Installations[0]
+	if m.focus == agentsPane {
+		agent := agents.Supported[m.cursor[agentsPane]]
+		if installation := installationFor(skill, agent.ID, m.scope); installation != nil {
+			source = *installation
+		}
+	}
 	if source.Broken {
 		m.setStatus("Cannot import a broken installation", nil)
 		return nil

@@ -94,7 +94,7 @@ func (s *Store) Repair(home, project string) (fixed []DoctorIssue, err error) {
 			}
 			_, stateErr := os.Stat(filepath.Join(root.Name(), path))
 			if agents.StoreKeyForTarget(storePath, target) != "" && errors.Is(stateErr, os.ErrNotExist) {
-				if err = root.Remove(path); err != nil {
+				if err = scopedRemoveLink(root, path); err != nil {
 					root.Close()
 					return err
 				}

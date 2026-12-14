@@ -205,6 +205,11 @@ func findSkill(skills []agents.Skill, query string) (agents.Skill, error) {
 		if skill.InStore && filepath.Base(skill.StorePath) == query || skill.Identity() == query {
 			return skill, nil
 		}
+		for _, inst := range skill.Installations {
+			if inst.Path == query {
+				return skill, nil
+			}
+		}
 		if skill.Name == query {
 			matches = append(matches, skill)
 		}

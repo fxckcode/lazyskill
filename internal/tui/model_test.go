@@ -15,7 +15,14 @@ import (
 
 func newTestPaths(t *testing.T) (home, project string, storage *store.Store) {
 	t.Helper()
-	return t.TempDir(), t.TempDir(), store.New(filepath.Join(t.TempDir(), "store"))
+	canonicalTemp := func() string {
+		path, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	return canonicalTemp(), canonicalTemp(), store.New(filepath.Join(canonicalTemp(), "store"))
 }
 
 func writeSkill(t *testing.T, path, content string) {
@@ -389,6 +396,67 @@ func TestPreviewFocusMouseScrollErrorDetailsAndRefresh(t *testing.T) {
 	}
 	if !strings.Contains(m.View(), "changed externally") {
 		t.Fatal("periodic scan did not update preview")
+	}
+}
+
+func TestPeriodicScanPreservesVersionAndScroll(t *testing.T) {
+	home, project, storage := newTestPaths(t)
+	if _, err := storage.CreateSkill("guide", ""); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(storage.Path, "guide", "SKILL.md")
+	writeSkill(t, path, strings.Repeat("body\n", 50))
+	if err := storage.UpdateSkill("guide", "Make a long diff"); err != nil {
+		t.Fatal(err)
+	}
+	m := testModel(home, project, storage)
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 25})
+	press(m, "3", "4", "j")
+	hash, offset := m.selectedVersion().Hash, m.previewOffset
+	if offset == 0 {
+		t.Fatal("test setup did not scroll")
+	}
+	writeSkill(t, path, "new snapshot")
+	if err := storage.UpdateSkill("guide", "New version"); err != nil {
+		t.Fatal(err)
+	}
+	deliver(m, m.scan(true)())
+	if m.cursor[versionsPane] != 1 || m.selectedVersion().Hash != hash || m.previewOffset != offset ||
+		!strings.Contains(m.diff, "Make a long diff") {
+		t.Fatalf("selection reset: version %d %+v offset %d", m.cursor[versionsPane], m.selectedVersion(), m.previewOffset)
+	}
+}
+
+func TestQuitWaitsForMutation(t *testing.T) {
+	home, project, storage := newTestPaths(t)
+	m := testModel(home, project, storage)
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 25})
+	operation := m.perform("Saving", func() error { return nil })
+	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("q")})
+	if cmd != nil || !strings.Contains(m.View(), operationInProgress) {
+		t.Fatalf("quit while saving: command=%v, status=%q", cmd != nil, m.status)
+	}
+	deliver(m, operation())
+	_, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("q")})
+	if cmd == nil {
+		t.Fatal("quit remained blocked after saving")
+	}
+}
+
+func TestImportPrefersHighlightedAgentInSelectedScope(t *testing.T) {
+	home, project, storage := newTestPaths(t)
+	global := filepath.Join(home, ".claude", "skills", "guide.md")
+	selected := filepath.Join(project, ".cursor", "skills", "guide.md")
+	for _, path := range []string{global, selected} {
+		writeSkill(t, path, "# Identical copies")
+	}
+	m := testModel(home, project, storage)
+	press(m, "2", "g", "j", "j", "i")
+	if info, err := os.Lstat(selected); err != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("highlighted project copy was not adopted: %v, %v", info, err)
+	}
+	if info, err := os.Lstat(global); err != nil || !info.Mode().IsRegular() {
+		t.Fatalf("global copy was modified: %v, %v", info, err)
 	}
 }
 

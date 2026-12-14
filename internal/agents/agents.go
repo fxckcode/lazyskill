@@ -77,6 +77,14 @@ func StoreKeyForTarget(root, target string) string {
 	if root == "" {
 		return ""
 	}
+	root, err := canonicalPath(root)
+	if err != nil {
+		return ""
+	}
+	target, err = canonicalPath(target)
+	if err != nil {
+		return ""
+	}
 	rel, err := filepath.Rel(root, target)
 	if err != nil || rel == "." || !filepath.IsLocal(rel) {
 		return ""
@@ -86,6 +94,29 @@ func StoreKeyForTarget(root, target string) string {
 		return ""
 	}
 	return key
+}
+
+func canonicalPath(path string) (string, error) {
+	path, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	resolved, err := filepath.EvalSymlinks(path)
+	if err == nil || !errors.Is(err, os.ErrNotExist) {
+		return resolved, err
+	}
+	if _, statErr := os.Lstat(path); !errors.Is(statErr, os.ErrNotExist) {
+		return "", err
+	}
+	parent := filepath.Dir(path)
+	if parent == path {
+		return "", err
+	}
+	resolved, err = canonicalPath(parent)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(resolved, filepath.Base(path)), nil
 }
 
 func Scan(homeDir, projectDir, storeDir string) ([]Skill, error) {
@@ -126,6 +157,9 @@ func ScanContext(ctx context.Context, homeDir, projectDir, storeDir string) ([]S
 		}
 		entries, err := os.ReadDir(dir)
 		if errors.Is(err, os.ErrNotExist) {
+			if info, statErr := os.Stat(dir); statErr == nil && !info.IsDir() {
+				return fmt.Errorf("skill directory is not a directory: %s", dir)
+			}
 			return nil
 		}
 		if err != nil {

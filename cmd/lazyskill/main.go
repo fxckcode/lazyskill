@@ -125,7 +125,10 @@ func interspersed(flags *flag.FlagSet, args []string) []string {
 		switches = append(switches, arg)
 		name, _, assigned := strings.Cut(strings.TrimLeft(arg, "-"), "=")
 		if found := flags.Lookup(name); found != nil && !assigned {
-			if b, ok := found.Value.(interface{ IsBoolFlag() bool }); (!ok || !b.IsBoolFlag()) && i+1 < len(args) {
+			if b, ok := found.Value.(interface{ IsBoolFlag() bool }); !ok || !b.IsBoolFlag() {
+				if i+1 == len(args) || args[i+1] == "--" {
+					return switches
+				}
 				i++
 				switches = append(switches, args[i])
 			}

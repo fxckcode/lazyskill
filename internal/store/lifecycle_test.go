@@ -180,13 +180,21 @@ func TestDoctorRepairsOnlyBrokenManagedLinks(t *testing.T) {
 	home, project := t.TempDir(), t.TempDir()
 	dir := filepath.Join(project, ".cursor", "skills")
 	writeFile(t, filepath.Join(dir, "valid.md"), "# Valid")
-	for name, target := range map[string]string{"managed": filepath.Join(s.Path, "missing"), "loop": "loop"} {
+	alias := filepath.Join(t.TempDir(), "store-alias")
+	if err := os.Symlink(s.Path, alias); err != nil {
+		t.Fatal(err)
+	}
+	for name, target := range map[string]string{
+		"managed": filepath.Join(alias, "missing", "SKILL.md"),
+		"nested":  filepath.Join(alias, "other", "nested", "SKILL.md"),
+		"loop":    "loop",
+	} {
 		if err := os.Symlink(target, filepath.Join(dir, name)); err != nil {
 			t.Fatal(err)
 		}
 	}
 	issues, err := s.Doctor(home, project)
-	if err != nil || len(issues) != 2 || issues[0].Kind != "broken" || issues[1].Kind != "broken" {
+	if err != nil || len(issues) != 3 || issues[0].Kind != "broken" || issues[1].Kind != "broken" || issues[2].Kind != "broken" {
 		t.Fatalf("doctor = %+v, %v", issues, err)
 	}
 	fixed, err := s.Repair(home, project)
@@ -194,6 +202,9 @@ func TestDoctorRepairsOnlyBrokenManagedLinks(t *testing.T) {
 		t.Fatalf("repair = %+v, %v", fixed, err)
 	}
 	if _, err := os.Readlink(filepath.Join(dir, "loop")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Readlink(filepath.Join(dir, "nested")); err != nil {
 		t.Fatal(err)
 	}
 	assertContent(t, filepath.Join(dir, "valid.md"), "# Valid")

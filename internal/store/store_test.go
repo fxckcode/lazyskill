@@ -123,13 +123,17 @@ func TestImportPreservesRelativeSymlinkTargets(t *testing.T) {
 	if err := s.ImportSkill("guide", source, true); err != nil {
 		t.Fatal(err)
 	}
+	sibling, err := filepath.EvalSymlinks(sibling)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, tc := range []struct{ name, target, body string }{
 		{"external", sibling, "sibling asset"},
 		{"internal", "assets/internal.txt", "internal asset"},
 	} {
 		link := filepath.Join(s.Path, "guide", tc.name)
 		target, err := os.Readlink(link)
-		if err != nil || target != tc.target {
+		if err != nil || target != filepath.FromSlash(tc.target) {
 			t.Errorf("link %s = %q, %v; want %q", tc.name, target, err, tc.target)
 		}
 		assertContent(t, filepath.Join(source, tc.name), tc.body)
@@ -146,7 +150,11 @@ func TestImportShareUpdateDiffAndRestore(t *testing.T) {
 		t.Fatal(err)
 	}
 	stored := filepath.Join(s.Path, "guide")
-	if link, err := os.Readlink(source); err != nil || link != stored {
+	want, err := filepath.EvalSymlinks(stored)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if link, err := filepath.EvalSymlinks(source); err != nil || link != want {
 		t.Fatalf("replaced source link = %q, %v", link, err)
 	}
 	agentDir := filepath.Join(root, "project", ".agent", "skills")

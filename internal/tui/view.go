@@ -116,10 +116,10 @@ func (m *Model) View() string {
 	if status == "" {
 		status = "Ready · " + m.project
 	}
-	if m.loading {
+	if m.loading && m.busy == "" {
 		status = "Scanning skills… · Esc cancel"
 	}
-	if m.busy != "" {
+	if m.busy != "" && m.status != operationInProgress {
 		status = m.busy + "…"
 	}
 	statusStyle := faint

@@ -36,7 +36,7 @@ func TestTUIRealPTY(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, script, "-q", "-e", "-E", "never", "-c",
-		`stty rows 26 cols 100; exec "$LAZYSKILL_PTY_EXE" -test.run '^TestPTYChild$'`, "/dev/null")
+		`stty raw -echo rows 26 cols 100; exec "$LAZYSKILL_PTY_EXE" -test.run '^TestPTYChild$'`, "/dev/null")
 	cmd.Env = append(os.Environ(), "TERM=xterm-256color", "HOME="+root, "LAZYSKILL_PTY_CHILD=1",
 		"LAZYSKILL_PTY_EXE="+exe, "LAZYSKILL_PTY_DIR="+root, "LAZYSKILL_PTY_STORE="+path)
 	input, err := cmd.StdinPipe()
