@@ -160,6 +160,42 @@ func TestAdoptShareUnshareAndScope(t *testing.T) {
 	}
 }
 
+func TestProjectScopeDoesNotMutateMatchingGlobalDirectory(t *testing.T) {
+	home, _, storage := newTestPaths(t)
+	source := filepath.Join(t.TempDir(), "guide.md")
+	writeSkill(t, source, "# Guide")
+	if err := storage.ImportSkill("guide", source, false); err != nil {
+		t.Fatal(err)
+	}
+	m := New(home, home+string(filepath.Separator)+".", storage)
+	link := filepath.Join(home, ".claude/skills/guide")
+	press(m, "2", "g", "s")
+	if !strings.Contains(m.status, "Press g to switch to global scope") {
+		t.Fatalf("expected status directing user to global scope, got %q", m.status)
+	}
+	if _, err := os.Lstat(link); !os.IsNotExist(err) {
+		t.Fatalf("project share created a global link: %v", err)
+	}
+	press(m, "g", "s")
+	target, err := os.Readlink(link)
+	if err != nil || target != filepath.Join(storage.Path, "guide") {
+		t.Fatalf("global share link = %q, %v", target, err)
+	}
+	press(m, "g", "s")
+	if got, err := os.Readlink(link); err != nil || got != target {
+		t.Fatalf("project unshare mutated the global link: %q, %v", got, err)
+	}
+	press(m, "g", "s")
+	if _, err := os.Lstat(link); !os.IsNotExist(err) {
+		t.Fatalf("global unshare left a link: %v", err)
+	}
+	m.cursor[agentsPane] = len(agents.Supported) - 1
+	press(m, "g", "s")
+	if got, err := os.Readlink(filepath.Join(home, ".pi/skills/guide")); err != nil || got != target {
+		t.Fatalf("project share with a distinct global directory was blocked: %q, %v", got, err)
+	}
+}
+
 func TestAdoptRefusesAnExistingStorePath(t *testing.T) {
 	home, project, storage := newTestPaths(t)
 	storedSource := filepath.Join(t.TempDir(), "original.md")

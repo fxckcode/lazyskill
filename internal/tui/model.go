@@ -374,6 +374,10 @@ func (m *Model) toggleShare() {
 	}
 	agent := agents.Supported[m.cursor[agentsPane]]
 	dir := agent.SkillDir(m.home, m.project, m.scope)
+	if m.scope == agents.Project && filepath.Clean(dir) == filepath.Clean(agent.SkillDir(m.home, m.project, agents.Global)) {
+		m.setStatus("Press g to switch to global scope; the project and global skill directories are the same", nil)
+		return
+	}
 	installation := installationFor(skill, agent.ID, m.scope)
 	if installation != nil {
 		if !installation.PointsToStore {
