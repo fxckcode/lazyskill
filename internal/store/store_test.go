@@ -7,6 +7,8 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/fxckcode/lazyskill/internal/agents"
 )
 
 func writeFile(t *testing.T, path, content string) {
@@ -402,4 +404,72 @@ func TestRejectedStoreOperationsPreserveData(t *testing.T) {
 	if err := s.CheckoutVersion("skill", "HEAD^"); err == nil {
 		t.Fatal("expected restore to reject a revision without the skill")
 	}
+}
+
+func TestDetectedBatchSelection(t *testing.T) {
+	home, project := t.TempDir(), t.TempDir()
+	s := New(filepath.Join(t.TempDir(), "store"))
+	if _, err := s.CreateSkill("guide", ""); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", "")
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("APPDATA", "")
+
+	if _, err := s.SetAgentLinksWithOptions("guide", "all", agents.Project, home, project, false, LinkOptions{Detected: []agents.DetectedAgent{}}); err == nil || !strings.Contains(err.Error(), "no CLI agents detected") || !strings.Contains(err.Error(), "--include-undetected") {
+		t.Fatalf("zero detection share = %v", err)
+	}
+
+	detected := []agents.DetectedAgent{{Agent: agents.Supported[0], ID: "claude", Status: agents.StatusConfigFound}}
+	results, err := s.SetAgentLinksWithOptions("guide", "all", agents.Project, home, project, false, LinkOptions{Detected: detected})
+	if err != nil || len(results) != 1 || results[0].Agent != "claude" || results[0].Status != "linked" {
+		t.Fatalf("detected-only share = %+v, %v", results, err)
+	}
+	if _, err := os.Lstat(filepath.Join(project, ".claude", "skills", "guide")); err != nil {
+		t.Fatalf("claude link missing: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(project, ".cursor", "skills", "guide")); !os.IsNotExist(err) {
+		t.Fatalf("cursor unexpectedly linked: %v", err)
+	}
+
+	if _, err := s.SetAgentLinksWithOptions("guide", "pi", agents.Project, home, project, false, LinkOptions{Detected: []agents.DetectedAgent{}}); err != nil {
+		t.Fatalf("explicit single undetected agent failed: %v", err)
+	}
+	piLink := filepath.Join(project, ".pi", "skills", "guide")
+	if _, err := os.Lstat(piLink); err != nil {
+		t.Fatalf("pi link missing: %v", err)
+	}
+
+	unshareResults, err := s.SetAgentLinksWithOptions("guide", "all", agents.Project, home, project, true, LinkOptions{Detected: []agents.DetectedAgent{}})
+	if err != nil || len(unshareResults) != 2 {
+		t.Fatalf("smart unshare = %+v, %v", unshareResults, err)
+	}
+	if unshareResults[0].Agent != "claude" || unshareResults[0].Status != "unlinked" || unshareResults[1].Agent != "pi" || unshareResults[1].Status != "unlinked" {
+		t.Fatalf("unexpected smart unshare results: %+v", unshareResults)
+	}
+	if _, err := os.Lstat(piLink); !os.IsNotExist(err) {
+		t.Fatalf("pi link survived smart unshare: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(project, ".cursor")); !os.IsNotExist(err) {
+		t.Fatalf("smart unshare created undetected agent directory: %v", err)
+	}
+
+	cursorSkill := filepath.Join(project, ".cursor", "skills", "guide", "SKILL.md")
+	writeFile(t, cursorSkill, "local cursor copy")
+	allResults, err := s.SetAgentLinksWithOptions("guide", "all", agents.Project, home, project, false, LinkOptions{IncludeUndetected: true})
+	if err == nil || len(allResults) != len(agents.Supported) {
+		t.Fatalf("include-undetected partial share = %+v, %v", allResults, err)
+	}
+	var cursorResult *LinkResult
+	for i := range allResults {
+		if allResults[i].Agent == "cursor" {
+			cursorResult = &allResults[i]
+			break
+		}
+	}
+	if cursorResult == nil || cursorResult.Status != "error" || !strings.Contains(cursorResult.Error, "already exists") {
+		t.Fatalf("unexpected cursor conflict result: %+v", cursorResult)
+	}
+	assertContent(t, cursorSkill, "local cursor copy")
 }

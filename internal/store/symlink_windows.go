@@ -1,6 +1,7 @@
 package store
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -8,7 +9,15 @@ import (
 )
 
 func scopedSymlink(root *os.Root, target, path string) error {
-	return withPinnedParent(root, path, func(path string) error { return os.Symlink(target, path) })
+	return withPinnedParent(root, path, func(full string) error {
+		err := os.Symlink(target, full)
+		if err != nil && !errors.Is(err, os.ErrExist) {
+			if _, statErr := os.Lstat(full); statErr == nil {
+				return &os.LinkError{Op: "symlink", Old: target, New: full, Err: os.ErrExist}
+			}
+		}
+		return err
+	})
 }
 
 func scopedRemoveLink(root *os.Root, path string) error {

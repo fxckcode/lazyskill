@@ -41,6 +41,7 @@ func run(args []string, stdout, stderr io.Writer) error {
 	projectDir := flags.String("dir", ".", "project directory to scan")
 	storeDir := flags.String("store", "", "Git store directory (default ~/.local/share/lazyskill/store)")
 	opts := commandOptions{}
+	flags.BoolVar(&opts.includeUndetected, "include-undetected", false, "include undetected supported agents when using --agent all")
 	flags.BoolVar(&opts.json, "json", false, "emit structured JSON")
 	flags.StringVar(&opts.name, "name", "", "store key for import/install")
 	flags.StringVar(&opts.ref, "ref", "", "Git branch, tag or commit to install")
@@ -77,6 +78,9 @@ func run(args []string, stdout, stderr io.Writer) error {
 	if flags.NArg() > 0 {
 		command = flags.Arg(0)
 		parameters = flags.Args()[1:]
+	}
+	if opts.includeUndetected && command != "share" && command != "unshare" {
+		return usageError{errors.New("--include-undetected is only supported by share and unshare")}
 	}
 	if command == "version" {
 		if len(parameters) != 0 {

@@ -38,7 +38,7 @@ func TestCommandHelpUsageAndPartialBulkOutput(t *testing.T) {
 		t.Fatal(err)
 	}
 	var out bytes.Buffer
-	err := run(append(args, "share", "guide", "--agent", "all", "--scope", "project", "--json"), &out, io.Discard)
+	err := run(append(args, "share", "guide", "--agent", "all", "--scope", "project", "--include-undetected", "--json"), &out, io.Discard)
 	var results []struct{ Agent, Error string }
 	if decodeErr := json.Unmarshal(out.Bytes(), &results); err == nil || decodeErr != nil || len(results) != 9 {
 		t.Fatalf("partial share: %s, %v, %v", out.String(), err, decodeErr)
@@ -400,5 +400,80 @@ func TestAgentsCommandReadOnly(t *testing.T) {
 	}
 	if _, err := os.Stat(storage.Path); !os.IsNotExist(err) {
 		t.Fatalf("store initialized by read-only agents command: %v", err)
+	}
+}
+
+func TestIncludeUndetectedRejectedForList(t *testing.T) {
+	var out, errOut bytes.Buffer
+	err := run([]string{"--include-undetected", "list"}, &out, &errOut)
+	var usage usageError
+	if !errors.As(err, &usage) || !strings.Contains(err.Error(), "only supported") {
+		t.Fatalf("expected command-specific usage error, got %v", err)
+	}
+}
+
+func TestBatchShareDetectedDefaultAndCLIOutput(t *testing.T) {
+	home, project, storePath := t.TempDir(), t.TempDir(), filepath.Join(t.TempDir(), "store")
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("APPDATA", "")
+
+	base := []string{"--store", storePath, "--dir", project}
+	if err := run(append(base, "create", "guide"), io.Discard, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", "")
+
+	var out bytes.Buffer
+	if err := run(append(base, "share", "guide", "--agent", "all", "--scope", "project"), &out, io.Discard); err == nil || !strings.Contains(err.Error(), "no CLI agents detected") {
+		t.Fatalf("zero detected share = %q, %v", out.String(), err)
+	}
+
+	out.Reset()
+	if err := run(append(base, "unshare", "guide", "--agent", "all", "--scope", "project"), &out, io.Discard); err != nil || !strings.Contains(out.String(), "unshare guide: no managed links in project") {
+		t.Fatalf("empty smart unshare output = %q, %v", out.String(), err)
+	}
+
+	if err := run(append(base, "share", "guide", "--agent", "pi", "--scope", "project"), io.Discard, io.Discard); err != nil {
+		t.Fatalf("explicit undetected share failed: %v", err)
+	}
+
+	out.Reset()
+	if err := run(append(base, "unshare", "guide", "--agent", "all", "--scope", "project"), &out, io.Discard); err != nil || !strings.Contains(out.String(), "pi: unlinked") {
+		t.Fatalf("smart unshare output = %q, %v", out.String(), err)
+	}
+
+	for _, dir := range []string{
+		filepath.Join(project, ".claude"),
+		filepath.Join(project, ".cursor", "skills", "guide"),
+	} {
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cursorFile := filepath.Join(project, ".cursor", "skills", "guide", "SKILL.md")
+	if err := os.WriteFile(cursorFile, []byte("local copy"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	out.Reset()
+	err := run(append(base, "share", "guide", "--agent", "all", "--scope", "project"), &out, io.Discard)
+	if err == nil || !strings.Contains(out.String(), "claude: linked") || !strings.Contains(out.String(), "cursor: error") {
+		t.Fatalf("text partial share = %q, %v", out.String(), err)
+	}
+	if data, readErr := os.ReadFile(cursorFile); readErr != nil || string(data) != "local copy" {
+		t.Fatalf("local copy modified: %q, %v", data, readErr)
+	}
+
+	out.Reset()
+	err = run(append(base, "share", "guide", "--agent", "all", "--scope", "project", "--json"), &out, io.Discard)
+	var results []struct{ Agent, Status, Error string }
+	if decodeErr := json.Unmarshal(out.Bytes(), &results); err == nil || decodeErr != nil || len(results) != 3 {
+		t.Fatalf("json partial share = %q, %v, %v", out.String(), err, decodeErr)
+	}
+	if results[0].Agent != "claude" || results[0].Status != "linked" ||
+		results[1].Agent != "cursor" || results[1].Status != "error" || !strings.Contains(results[1].Error, "already exists") ||
+		results[2].Agent != "pi" || results[2].Status != "linked" {
+		t.Fatalf("unexpected json results: %+v", results)
 	}
 }
