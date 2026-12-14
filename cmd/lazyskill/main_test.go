@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/fxckcode/lazyskill/internal/store"
 )
 
 func TestCommandHelpUsageAndPartialBulkOutput(t *testing.T) {
@@ -350,5 +352,53 @@ func TestTrailingValueFlagRequiresArgument(t *testing.T) {
 		if !errors.As(err, &usage) || !strings.Contains(err.Error(), "flag needs an argument: -dir") {
 			t.Fatalf("%v = %v; expected missing argument usage error", args, err)
 		}
+	}
+}
+
+func TestAgentsCommandReadOnly(t *testing.T) {
+	home, project := t.TempDir(), t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("APPDATA", "")
+	t.Setenv("PATH", "")
+	if err := os.MkdirAll(filepath.Join(home, ".claude"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	storage := store.New(filepath.Join(t.TempDir(), "store"))
+
+	var textOut, textErr bytes.Buffer
+	if err := run([]string{"agents", "--dir", project, "--store", storage.Path}, &textOut, &textErr); err != nil {
+		t.Fatalf("agents text mode: %v (stderr=%q)", err, textErr.String())
+	}
+	text := textOut.String()
+	for _, col := range []string{"ID", "Name", "Status", "Evidence", "claude", "config"} {
+		if !strings.Contains(text, col) {
+			t.Fatalf("agents text output missing %q:\n%s", col, text)
+		}
+	}
+
+	var jsonOut, jsonErr bytes.Buffer
+	if err := run([]string{"agents", "--dir", project, "--store", storage.Path, "--json"}, &jsonOut, &jsonErr); err != nil {
+		t.Fatalf("agents json mode: %v (stderr=%q)", err, jsonErr.String())
+	}
+	var detected []struct {
+		ID     string `json:"id"`
+		Status string `json:"status"`
+	}
+	if err := json.Unmarshal(jsonOut.Bytes(), &detected); err != nil {
+		t.Fatalf("decode agents json: %v\n%s", err, jsonOut.String())
+	}
+	statuses := make(map[string]string, len(detected))
+	for _, d := range detected {
+		statuses[d.ID] = d.Status
+	}
+	if statuses["claude"] != "config" {
+		t.Fatalf("claude status = %q, want config", statuses["claude"])
+	}
+	if statuses["codex"] != "not_installed" {
+		t.Fatalf("codex status = %q, want not_installed", statuses["codex"])
+	}
+	if _, err := os.Stat(storage.Path); !os.IsNotExist(err) {
+		t.Fatalf("store initialized by read-only agents command: %v", err)
 	}
 }

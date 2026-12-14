@@ -28,6 +28,9 @@ type Model struct {
 	home, project string
 	store         *store.Store
 
+	detected            []agents.DetectedAgent
+	detect              func(string, string) []agents.DetectedAgent
+	showAllAgents       bool
 	skills              []agents.Skill
 	matches             []int
 	versions            []store.Version
@@ -62,7 +65,7 @@ type Model struct {
 }
 
 func New(home, project string, storage *store.Store) *Model {
-	return &Model{home: home, project: project, store: storage, scope: agents.Global, loading: true}
+	return &Model{home: home, project: project, store: storage, scope: agents.Global, loading: true, detect: agents.Detect}
 }
 
 func (m *Model) Init() tea.Cmd { return func() tea.Msg { return startScan{} } }
@@ -161,6 +164,12 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					selected = &agents.Skill{InStore: true, StorePath: m.selectNext}
 					m.selectNext = ""
 				}
+				oldID := ""
+				if selected := m.selectedAgent(); selected != nil {
+					oldID = selected.Agent.ID
+				}
+				m.detected = msg.detected
+				m.selectAgentID(oldID)
 				m.skills, m.dirty = msg.skills, msg.dirty
 				m.selectFiltered(selected)
 				if skill := m.selectedSkill(); !msg.periodic || skill == nil || skill.Identity() != identity {
@@ -302,6 +311,21 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.query = ""
 				m.applyFilter(selected)
 			}
+		case "a":
+			if m.busy != "" {
+				return m, nil
+			}
+			id := ""
+			if selected := m.selectedAgent(); selected != nil {
+				id = selected.Agent.ID
+			}
+			m.showAllAgents = !m.showAllAgents
+			m.selectAgentID(id)
+			if m.showAllAgents {
+				m.setStatus("Showing all supported agents", nil)
+			} else {
+				m.setStatus("Showing detected agents only", nil)
+			}
 		case "g":
 			if m.scope == agents.Global {
 				m.scope = agents.Project
@@ -399,13 +423,56 @@ func (m *Model) setFocus(focus pane) {
 	m.loadDiff()
 }
 
+func (m *Model) detectedCount() int {
+	count := 0
+	for _, d := range m.detected {
+		if d.Detected() {
+			count++
+		}
+	}
+	return count
+}
+
+func (m *Model) visibleAgents() []agents.DetectedAgent {
+	if m.detected == nil {
+		return agents.DetectWith("", "", nil)
+	}
+	var detected []agents.DetectedAgent
+	for _, d := range m.detected {
+		if d.Detected() {
+			detected = append(detected, d)
+		}
+	}
+	if m.showAllAgents || len(detected) == 0 {
+		return m.detected
+	}
+	return detected
+}
+func (m *Model) selectedAgent() *agents.DetectedAgent {
+	list := m.visibleAgents()
+	i := m.cursor[agentsPane]
+	if i < 0 || i >= len(list) {
+		return nil
+	}
+	return &list[i]
+}
+func (m *Model) selectAgentID(id string) {
+	list := m.visibleAgents()
+	for i, d := range list {
+		if id != "" && d.Agent.ID == id {
+			m.cursor[agentsPane] = i
+			return
+		}
+	}
+	m.cursor[agentsPane] = clampCursor(m.cursor[agentsPane], len(list))
+}
 func (m *Model) move(delta int) {
 	var count int
 	switch m.focus {
 	case skillsPane:
 		count = len(m.matches)
 	case agentsPane:
-		count = len(agents.Supported)
+		count = len(m.visibleAgents())
 	case versionsPane:
 		count = len(m.versions)
 	}
@@ -447,6 +514,7 @@ type scanResult struct {
 	id       int
 	periodic bool
 	skills   []agents.Skill
+	detected []agents.DetectedAgent
 	dirty    map[string]bool
 	err      error
 }
@@ -473,10 +541,13 @@ func (m *Model) scan(periodic bool) tea.Cmd {
 	m.cancel = cancel
 	m.scanID++
 	m.loading = true
-	id, home, project, storage := m.scanID, m.home, m.project, m.store
+	id, home, project, storage, detect := m.scanID, m.home, m.project, m.store, m.detect
+	if detect == nil {
+		detect = agents.Detect
+	}
 	return func() tea.Msg {
 		skills, err := agents.ScanContext(ctx, home, project, storage.Path)
-		result := scanResult{id: id, periodic: periodic, skills: skills, dirty: make(map[string]bool), err: err}
+		result := scanResult{id: id, periodic: periodic, skills: skills, detected: detect(home, project), dirty: make(map[string]bool), err: err}
 		for _, skill := range skills {
 			if ctx.Err() != nil {
 				break
@@ -623,7 +694,10 @@ func (m *Model) importSkill() tea.Cmd {
 	}
 	source := skill.Installations[0]
 	if m.focus == agentsPane {
-		agent := agents.Supported[m.cursor[agentsPane]]
+		agent := m.selectedAgent()
+		if agent == nil {
+			return nil
+		}
 		if installation := installationFor(skill, agent.ID, m.scope); installation != nil {
 			source = *installation
 		}
@@ -666,7 +740,10 @@ func (m *Model) toggleShare() tea.Cmd {
 		m.setStatus("Import a skill with i before sharing", nil)
 		return nil
 	}
-	agent := agents.Supported[m.cursor[agentsPane]]
+	agent := m.selectedAgent()
+	if agent == nil {
+		return nil
+	}
 	dir := agent.SkillDir(m.home, m.project, m.scope)
 	if m.scope == agents.Project && filepath.Clean(dir) == filepath.Clean(agent.SkillDir(m.home, m.project, agents.Global)) {
 		m.setStatus("Press g to switch to global scope; the project and global skill directories are the same", nil)

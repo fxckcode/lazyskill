@@ -60,6 +60,7 @@ func deliver(m *Model, msg tea.Msg) {
 
 func testModel(home, project string, storage *store.Store) *Model {
 	m := New(home, project, storage)
+	m.detect = func(home, project string) []agents.DetectedAgent { return agents.DetectWith("", "", nil) }
 	deliver(m, m.refresh()())
 	return m
 }
@@ -591,5 +592,51 @@ func TestCreateRenameAndDeleteDialogs(t *testing.T) {
 	press(m, "x", "y")
 	if m.selectedSkill() != nil {
 		t.Fatal("confirmed delete did not remove skill")
+	}
+}
+
+func TestDetectedAgentsVisibility(t *testing.T) {
+	home, project, storage := newTestPaths(t)
+	m := New(home, project, storage)
+	m.detected = []agents.DetectedAgent{{Agent: agents.Supported[0], Status: agents.StatusInstalled}, {Agent: agents.Supported[1], Status: agents.StatusNotInstalled}}
+	if len(m.visibleAgents()) != 1 {
+		t.Fatal("expected detected-only view")
+	}
+	press(m, "a")
+	if len(m.visibleAgents()) != 2 {
+		t.Fatal("expected all agents")
+	}
+}
+
+func TestDetectedAgentsSelectionAndFallback(t *testing.T) {
+	home, project, storage := newTestPaths(t)
+	m := New(home, project, storage)
+	all := agents.DetectWith("", "", nil)
+	m.detected = all
+	if len(m.visibleAgents()) != len(agents.Supported) {
+		t.Fatal("zero detections should show all")
+	}
+	all[1].Status = agents.StatusConfigFound
+	all[3].Status = agents.StatusInstalled
+	m.detected = all
+	if len(m.visibleAgents()) != 2 {
+		t.Fatal("expected two detected agents")
+	}
+	m.cursor[agentsPane] = 1
+	press(m, "a")
+	if m.selectedAgent().Agent.ID != "windsurf" {
+		t.Fatal("selection was not preserved")
+	}
+	m.cursor[agentsPane] = 8
+	press(m, "a")
+	if m.cursor[agentsPane] != 1 {
+		t.Fatal("selection was not clamped")
+	}
+	m.scanID = 1
+	replacement := agents.DetectWith("", "", nil)
+	replacement[0].Status = agents.StatusInstalled
+	m.Update(scanResult{id: 1, detected: replacement, dirty: map[string]bool{}})
+	if m.cursor[agentsPane] != 0 || m.selectedAgent().Agent.ID != "claude" {
+		t.Fatal("rescan did not clamp selection")
 	}
 }

@@ -66,7 +66,7 @@ func run(args []string, stdout, stderr io.Writer) error {
 			}
 		}
 		fmt.Fprintln(flags.Output(), "Usage: lazyskill [flags] [command [arguments]]")
-		fmt.Fprintln(flags.Output(), "Commands: list, show, import, install, create, edit, rename, delete, duplicate, share, unshare, update, history, diff, checkout, restore, doctor, version")
+		fmt.Fprintln(flags.Output(), "Commands: agents, list, show, import, install, create, edit, rename, delete, duplicate, share, unshare, update, history, diff, checkout, restore, doctor, version")
 		flags.PrintDefaults()
 	}
 	if err := flags.Parse(ordered); err != nil {

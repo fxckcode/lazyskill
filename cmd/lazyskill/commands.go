@@ -21,7 +21,7 @@ type commandOptions struct {
 }
 
 var commandUsage = map[string]string{
-	"list": "", "show": "<key|path>", "edit": "<key|path>", "version": "",
+	"agents": "", "list": "", "show": "<key|path>", "edit": "<key|path>", "version": "",
 	"import": "<path> [--name KEY] [--keep-copy]", "install": "<url> [--name KEY] [--ref REF]",
 	"create": "<key> [--description TEXT]", "rename": "<old-key> <new-key> [--force]", "delete": "<key> [--force]", "duplicate": "<key> <new-key>",
 	"share": "<key> --agent ID|all [--scope global|project]", "unshare": "<key> --agent ID|all [--scope global|project]",
@@ -31,7 +31,7 @@ var commandUsage = map[string]string{
 
 func (o commandOptions) run(command string, args []string, home, project string, storage *store.Store, out, stderr io.Writer) error {
 	arity := map[string][2]int{
-		"list": {0, 0}, "show": {1, 1}, "import": {1, 1}, "install": {1, 1}, "create": {1, 1},
+		"agents": {0, 0}, "list": {0, 0}, "show": {1, 1}, "import": {1, 1}, "install": {1, 1}, "create": {1, 1},
 		"edit": {1, 1}, "rename": {2, 2}, "delete": {1, 1}, "duplicate": {2, 2}, "share": {1, 1}, "unshare": {1, 1},
 		"update": {1, 1}, "history": {1, 1}, "diff": {1, 3}, "checkout": {2, 2}, "restore": {2, 2}, "doctor": {0, 0},
 	}
@@ -59,6 +59,29 @@ func (o commandOptions) run(command string, args []string, home, project string,
 	}
 	var err error
 	switch command {
+	case "agents":
+		detected := agents.Detect(home, project)
+		if o.json {
+			return encode.Encode(detected)
+		}
+		tab := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
+		fmt.Fprintln(tab, "ID\tName\tStatus\tEvidence\tGlobal Path\tProject Path")
+		for _, d := range detected {
+			evidence := "-"
+			if d.BinaryPath != "" {
+				evidence = "binary: " + d.BinaryPath
+			}
+			if d.ConfigPath != "" {
+				if evidence != "-" {
+					evidence += ", "
+				} else {
+					evidence = ""
+				}
+				evidence += "config: " + d.ConfigPath
+			}
+			fmt.Fprintf(tab, "%s\t%s\t%s\t%s\t%s\t%s\n", d.ID, d.Name, d.Status, evidence, d.GlobalDir, d.ProjectDir)
+		}
+		return tab.Flush()
 	case "list":
 		for _, issue := range storage.MetadataIssues() {
 			if _, err := fmt.Fprintf(stderr, "%s: %s (%s)\n", issue.Kind, issue.Path, issue.Detail); err != nil {

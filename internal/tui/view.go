@@ -27,6 +27,7 @@ var helpText = strings.Join([]string{
 	"/                     Filter skills by name or description",
 	"Enter / Esc           Leave filter; Esc again clears it",
 	"g                     Switch between global and project",
+	"a                     Toggle all supported agents",
 	"Space / s             Share or unshare the selected agent",
 	"S                     Batch share or unshare in active scope",
 	"i                     Import and link the selected skill",
@@ -99,6 +100,17 @@ func (m *Model) View() string {
 	}
 	skills := box(skillTitle, m.skillRows(l.left-4, l.skills-3), l.left, l.skills, m.focus == skillsPane)
 	agentTitle := "[2] Agents (" + m.scope + ")"
+	var extra string
+	if m.showAllAgents {
+		extra = " · all"
+	} else if detected := m.detectedCount(); detected == 0 {
+		extra = fmt.Sprintf(" · 0/%d (all)", len(agents.Supported))
+	} else {
+		extra = fmt.Sprintf(" · %d/%d · a:all", detected, len(agents.Supported))
+	}
+	if ansi.StringWidth(agentTitle+extra) <= l.left-4 {
+		agentTitle += extra
+	}
 	if ansi.StringWidth(agentTitle) > l.left-4 {
 		agentTitle = "[2] Agents " + strings.ToUpper(m.scope[:1])
 	}
@@ -199,11 +211,12 @@ func skillBadges(skill agents.Skill) (string, int) {
 func (m *Model) agentRows(width, height int) []string {
 	rows := make([]string, 0, height)
 	cursor, skill := m.cursor[agentsPane], m.selectedSkill()
-	start, end := window(cursor, len(agents.Supported), height)
+	visible := m.visibleAgents()
+	start, end := window(cursor, len(visible), height)
 	for i := start; i < end; i++ {
-		agent := agents.Supported[i]
+		agent := visible[i]
 		status := " [--]"
-		if installation := installationFor(skill, agent.ID, m.scope); installation != nil {
+		if installation := installationFor(skill, agent.Agent.ID, m.scope); installation != nil {
 			status = " [local]"
 			if installation.PointsToStore {
 				status = " [linked]"
@@ -212,7 +225,17 @@ func (m *Model) agentRows(width, height int) []string {
 				status = " [broken]"
 			}
 		}
-		rows = append(rows, listRow(agent.Name, status, width, i == cursor))
+		badge := " (off)"
+		if agent.Status == agents.StatusInstalled {
+			badge = " (CLI)"
+		} else if agent.Status == agents.StatusConfigFound {
+			badge = " (cfg)"
+		}
+		row := listRow(agent.Agent.Name, badge+status, width, i == cursor)
+		if agent.Status == agents.StatusNotInstalled && i != cursor {
+			row = faint.Render(row)
+		}
+		rows = append(rows, row)
 	}
 	return rows
 }
