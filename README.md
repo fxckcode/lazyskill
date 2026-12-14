@@ -94,7 +94,7 @@ to the directory you launch from or set with `--dir`.
 | --- | --- |
 | `m` | Open contextual actions menu |
 | `C` | Check all Git sources for updates on demand |
-| Mouse click | Focus pane, select row, or cycle Preview tabs |
+| Mouse click | Focus pane, select row, or select Preview tabs |
 | `1` / `2` / `3` / `4`, Tab / Shift+Tab | Focus Skills, Agents, Versions, or Preview |
 | `j` / `k`, ↑ / ↓ | Move within the focused pane |
 | `[` / `]` | Switch between Content, Diff, and Info tabs |

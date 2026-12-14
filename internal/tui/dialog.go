@@ -573,7 +573,7 @@ func (m *Model) actionsDialog() {
 	if skill != nil {
 		if !skill.InStore {
 			add("Import into central store (i)", "i")
-			add("Import & share with agents (s)", "S")
+			add("Import & share with agents (S)", "S")
 		} else {
 			if m.focus == agentsPane && m.selectedAgent() != nil {
 				add("Toggle share for "+m.selectedAgent().Agent.Name+" (Space)", " ")

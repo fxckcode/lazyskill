@@ -25,7 +25,7 @@ var helpText = strings.Join([]string{
 	"m                     Open contextual actions menu",
 	"1 / 2 / 3 / 4         Focus Skills, Agents, Versions, Preview",
 	"Tab / Shift+Tab       Cycle focus forward / back",
-	"Click                 Focus pane, select row, or cycle Preview tab",
+	"Click                 Focus pane, select row, or select Preview tab",
 	"j / k, ↑ / ↓          Select next / previous row",
 	"/                     Filter skills by name or description",
 	"Enter / Esc           Leave filter; Esc again clears it",
@@ -153,8 +153,7 @@ func (m *Model) View() string {
 	versions := box("[3] Versions", m.versionRows(l.left-4, versionHeight-3), l.left, versionHeight, m.focus == versionsPane)
 	left := lipgloss.JoinVertical(lipgloss.Left, skills, sharing, versions)
 
-	active := []string{"[1 Content]", "[2 Diff]", "[3 Info]"}[m.tabs]
-	title := "[4] Preview · " + active
+	title, _ := previewHeader(l.right-4, m.tabs)
 	lines := m.previewLines()
 	offset := min(m.previewOffset, max(0, len(lines)-m.previewRows()))
 	right := box(title, lines[offset:], l.right, l.body, m.focus == previewPane)
@@ -178,6 +177,37 @@ func (m *Model) View() string {
 	}
 	footer := faint.Render(clip(hints, m.width)) + "\n" + statusStyle.Render(clip(inline(status), m.width))
 	return lipgloss.JoinHorizontal(lipgloss.Top, left, right) + "\n" + footer
+}
+
+func previewHeader(inner, active int) (string, [3][2]int) {
+	prefix := "[4] Preview · "
+	labels := [3]string{"1 Content", "2 Diff", "3 Info"}
+	if inner < 39 {
+		prefix = "Preview · "
+		labels = [3]string{"1", "2", "3"}
+	}
+	if inner < 17 {
+		prefix = ""
+	}
+	var b strings.Builder
+	b.WriteString(prefix)
+	pos := ansi.StringWidth(prefix)
+	var spans [3][2]int
+	for i, label := range labels {
+		if i > 0 {
+			b.WriteByte(' ')
+			pos++
+		}
+		part := label
+		if i == active {
+			part = "[" + label + "]"
+		}
+		w := ansi.StringWidth(part)
+		spans[i] = [2]int{pos, pos + w}
+		b.WriteString(part)
+		pos += w
+	}
+	return b.String(), spans
 }
 
 func box(title string, lines []string, width, height int, active bool) string {

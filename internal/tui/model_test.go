@@ -1075,7 +1075,7 @@ func TestActionsContextAndSymlinkWarningT5(t *testing.T) {
 		}
 		return strings.Join(a, "\n")
 	}
-	for _, want := range []string{"Import into central store", "Import & share"} {
+	for _, want := range []string{"Import into central store", "Import & share with agents (S)"} {
 		if !strings.Contains(labels(), want) {
 			t.Fatal(labels())
 		}
@@ -1119,7 +1119,7 @@ func TestActionsContextAndSymlinkWarningT5(t *testing.T) {
 	}
 }
 
-func TestMouseClickFocusesPanesSelectsRowsAndCyclesPreviewTab(t *testing.T) {
+func TestMouseClickFocusesPanesSelectsRowsAndSelectsPreviewTab(t *testing.T) {
 	home, project, storage := newTestPaths(t)
 	writeSkill(t, filepath.Join(project, ".pi/skills/a/SKILL.md"), "a")
 	if _, err := storage.CreateSkill("b", "first"); err != nil {
@@ -1149,16 +1149,107 @@ func TestMouseClickFocusesPanesSelectsRowsAndCyclesPreviewTab(t *testing.T) {
 	if m.focus != versionsPane || m.cursor[versionsPane] != 1 || m.tabs != 1 || strings.TrimSpace(m.diff) == "" {
 		t.Fatalf("versions: focus=%v cursor=%v tab=%d diff=%q", m.focus, m.cursor, m.tabs, m.diff)
 	}
-	tab := m.tabs
-	click(l.left+1, 1)
-	if m.focus != previewPane || m.tabs != (tab+1)%3 {
-		t.Fatalf("preview tab: focus=%v tab=%d", m.focus, m.tabs)
+	_, spans := previewHeader(l.right-4, m.tabs)
+	click(l.left+2+spans[1][0], 1)
+	if m.focus != previewPane || m.tabs != 1 {
+		t.Fatalf("clicking active tab switched tabs: focus=%v tab=%d", m.focus, m.tabs)
+	}
+	click(l.left+2+spans[2][0], 1)
+	if m.tabs != 2 {
+		t.Fatalf("clicking Info tab: got tab=%d", m.tabs)
+	}
+	_, spans = previewHeader(l.right-4, m.tabs)
+	click(l.left+2+spans[0][0], 1)
+	if m.tabs != 0 {
+		t.Fatalf("clicking Content tab: got tab=%d", m.tabs)
+	}
+	click(l.left+2, 1)
+	if m.tabs != 0 {
+		t.Fatalf("clicking prefix changed tab: got tab=%d", m.tabs)
+	}
+	m.width = 50
+	nl := m.layout()
+	title, compactSpans := previewHeader(nl.right-4, m.tabs)
+	if !strings.Contains(title, "[1] 2 3") {
+		t.Fatalf("expected compact preview header, got %q", title)
+	}
+	click(nl.left+2+compactSpans[2][0], 1)
+	if m.tabs != 2 {
+		t.Fatalf("clicking compact tab 3: got tab=%d", m.tabs)
 	}
 	m.dialog = &dialog{title: "open"}
-	tab = m.tabs
-	click(l.left+1, 1)
+	tab := m.tabs
+	_, spans = previewHeader(nl.right-4, m.tabs)
+	click(nl.left+2+spans[0][0], 1)
 	if m.tabs != tab {
 		t.Fatal("dialog click changed tab")
+	}
+}
+
+func TestBulkSourceUpdateOnlyTargetsCheckedAvailableSkills(t *testing.T) {
+	if testing.Short() {
+		t.Skip("uses local Git repositories")
+	}
+	home, project, storage := newTestPaths(t)
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	initRepo := func(name, content string) string {
+		repo := filepath.Join(t.TempDir(), name)
+		if err := os.MkdirAll(repo, 0700); err != nil {
+			t.Fatal(err)
+		}
+		git := func(args ...string) {
+			cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("git %v: %s: %v", args, out, err)
+			}
+		}
+		git("init")
+		git("config", "user.name", "test")
+		git("config", "user.email", "test@local")
+		writeSkill(t, filepath.Join(repo, "SKILL.md"), content)
+		git("add", "SKILL.md")
+		git("commit", "-m", "base")
+		return repo
+	}
+	u1 := initRepo("u1", "one base\n")
+	u2 := initRepo("u2", "two base\n")
+	if err := storage.InstallFromGit(u1, "", "one"); err != nil {
+		t.Fatal(err)
+	}
+	if err := storage.InstallFromGit(u2, "", "two"); err != nil {
+		t.Fatal(err)
+	}
+	writeSkill(t, filepath.Join(u1, "SKILL.md"), "one remote\n")
+	if out, err := exec.Command("git", "-C", u1, "commit", "-am", "remote 1").CombinedOutput(); err != nil {
+		t.Fatalf("commit u1: %s: %v", out, err)
+	}
+	m := testModel(home, project, storage)
+	press(m, "C")
+	if m.dialog == nil || m.dialog.title != "Source updates" || len(m.dialog.options) == 0 || m.dialog.options[0].label != "Update available skills (1)" {
+		t.Fatalf("unexpected dialog: %+v", m.dialog)
+	}
+	if m.updates["one"].State != store.CheckUpdateAvailable || m.updates["two"].State != store.CheckUpToDate {
+		t.Fatalf("unexpected check states: %+v", m.updates)
+	}
+	writeSkill(t, filepath.Join(u2, "SKILL.md"), "two remote\n")
+	if out, err := exec.Command("git", "-C", u2, "commit", "-am", "remote 2").CombinedOutput(); err != nil {
+		t.Fatalf("commit u2: %s: %v", out, err)
+	}
+	press(m, "1")
+	if m.dialog == nil || m.dialog.title != "Update results" {
+		t.Fatalf("expected Update results dialog: %+v", m.dialog)
+	}
+	if strings.Contains(m.dialog.detail, "two:") {
+		t.Fatalf("uncounted skill was targeted: %s", m.dialog.detail)
+	}
+	oneData, err := os.ReadFile(filepath.Join(storage.Path, "one", "SKILL.md"))
+	if err != nil || string(oneData) != "one remote\n" {
+		t.Fatalf("one content = %q err=%v", oneData, err)
+	}
+	twoData, err := os.ReadFile(filepath.Join(storage.Path, "two", "SKILL.md"))
+	if err != nil || string(twoData) != "two base\n" {
+		t.Fatalf("two should stay untouched, got %q err=%v", twoData, err)
 	}
 }
 func TestDoctorDialogShowsIncompleteRegistryGuidance(t *testing.T) {

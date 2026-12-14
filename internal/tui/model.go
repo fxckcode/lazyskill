@@ -225,7 +225,7 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.busy = ""
 		m.updates = make(map[string]store.UpstreamCheckResult, len(msg.results))
 		var lines []string
-		available := 0
+		var availableKeys []string
 		for _, result := range msg.results {
 			m.updates[result.Key] = result
 			line := fmt.Sprintf("%s: %s", result.Key, result.State)
@@ -240,19 +240,20 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			lines = append(lines, line)
 			if result.State == store.CheckUpdateAvailable {
-				available++
+				availableKeys = append(availableKeys, result.Key)
 			}
 		}
 		if len(lines) == 0 {
 			lines = append(lines, "No stored skills to check.")
 		}
-		m.setStatus(fmt.Sprintf("%d updates available", available), msg.err)
+		m.setStatus(fmt.Sprintf("%d updates available", len(availableKeys)), msg.err)
 		options := []dialogOption{}
-		if available > 0 {
-			options = append(options, dialogOption{fmt.Sprintf("Update available skills (%d)", available), func() tea.Cmd {
+		if len(availableKeys) > 0 {
+			keys := append([]string(nil), availableKeys...)
+			options = append(options, dialogOption{fmt.Sprintf("Update available skills (%d)", len(keys)), func() tea.Cmd {
 				m.busy = "Updating sources"
 				return func() tea.Msg {
-					results, err := m.store.UpdateAllFromUpstream()
+					results, err := m.store.UpdateSkillsFromUpstream(keys)
 					return batchUpdateResult{results, err}
 				}
 			}})
@@ -393,9 +394,18 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					m.setFocus(previewPane)
 				}
 				if msg.Y == 1 {
-					m.tabs = (m.tabs + 1) % 3
-					m.previewOffset = 0
-					m.loadDiff()
+					col := msg.X - l.left - 2
+					_, spans := previewHeader(l.right-4, m.tabs)
+					for tab, span := range spans {
+						if col >= span[0] && col < span[1] {
+							if m.tabs != tab {
+								m.tabs = tab
+								m.previewOffset = 0
+								m.loadDiff()
+							}
+							break
+						}
+					}
 				}
 			}
 		}

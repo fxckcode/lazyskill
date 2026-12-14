@@ -250,6 +250,10 @@ func (s *Store) UpdateAllFromUpstream() ([]UpstreamBatchResult, error) {
 	if err != nil {
 		return nil, err
 	}
+	return s.UpdateSkillsFromUpstream(keys)
+}
+
+func (s *Store) UpdateSkillsFromUpstream(keys []string) ([]UpstreamBatchResult, error) {
 	results := make([]UpstreamBatchResult, 0, len(keys))
 	var joined error
 	for _, key := range keys {
