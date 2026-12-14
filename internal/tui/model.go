@@ -40,23 +40,27 @@ type Model struct {
 	updates       map[string]store.UpstreamCheckResult
 	// provenance is keyed by skill identity and filled by scans, because
 	// computing it reads lockfiles and installed files.
-	provenance          map[string]*store.SkillProvenance
-	lockKeys            map[string]string
-	focus               pane
-	cursor              [paneCount]int
-	scope               string
-	query               string
-	filter              bool
-	help                bool
-	tabs                int
-	origin              pane
-	dirty               map[string]bool
-	dialog              *dialog
-	loading             bool
-	scanID              int
-	cancel              context.CancelFunc
-	busy                string
-	selectNext          string
+	provenance map[string]*store.SkillProvenance
+	lockKeys   map[string]string
+	focus      pane
+	cursor     [paneCount]int
+	scope      string
+	query      string
+	filter     bool
+	help       bool
+	tabs       int
+	origin     pane
+	dirty      map[string]bool
+	dialog     *dialog
+	loading    bool
+	scanID     int
+	cancel     context.CancelFunc
+	busy       string
+	selectNext string
+	// selectPath selects the skill installed there after the next scan.
+	selectPath          string
+	hubID               int
+	hubCancel           context.CancelFunc
 	afterScan           func(*Model) tea.Cmd
 	baseHash, baseSkill string
 	previewCmd          tea.Cmd
@@ -131,6 +135,10 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case scheduledScan:
 		m.update(msg.scanResult)
 		return m, tick()
+	case hubResult:
+		if msg.id == m.hubID {
+			return m, msg.apply(m)
+		}
 	case queryResult:
 		if msg.id == m.queryID {
 			m.checking = false
@@ -175,6 +183,12 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				if m.selectNext != "" {
 					selected = &agents.Skill{InStore: true, StorePath: m.selectNext}
 					m.selectNext = ""
+				}
+				if m.selectPath != "" {
+					if installed := installedAt(msg.skills, m.selectPath); installed != nil {
+						selected = installed
+					}
+					m.selectPath = ""
 				}
 				oldID := ""
 				if selected := m.selectedAgent(); selected != nil {
@@ -445,6 +459,9 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.cancel()
 			}
 			m.cancelReads()
+			if m.hubCancel != nil {
+				m.hubCancel()
+			}
 			return m, tea.Quit
 		}
 		if m.dialog != nil {

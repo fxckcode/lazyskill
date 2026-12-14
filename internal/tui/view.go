@@ -34,10 +34,14 @@ var helpText = strings.Join([]string{
 	"a                     Toggle all supported agents",
 	"Space / s             Toggle agent sharing or open guided sharing",
 	"S                     Open guided share or unshare menu",
-	"i                     Import and link the selected skill",
-	"I                     Install skill from Git source",
-	"U                     Update from Git source (upstream)",
-	"C                     Check all Git sources for updates",
+	"i                     Import (adopt) and link the selected skill",
+	"I / m                 Install Hub: skills.sh search, URL, or path",
+	"  Space / a           Toggle one / all skills in the Hub list",
+	"  Destination         lazyskill store or skills lockfile",
+	"  Esc                 Back one step; cancel a search or install",
+	"U                     Update from source (store or lockfile)",
+	"  Local edits         Adopt into the store, or Overwrite",
+	"C                     Check store and lockfile sources",
 	"n / R / x             Create / rename / delete a stored skill",
 	"y / z                 Duplicate / restore a deleted skill",
 	"e                     Edit the skill in your editor",
@@ -53,7 +57,8 @@ var helpText = strings.Join([]string{
 	"?                     Toggle help (Esc closes it)",
 	"q / Ctrl+C            Quit",
 	"",
-	"Badges: G global · P project · S store · L linked · * dirty · ↑ update available",
+	"Badges: G global · P project · S store · L linked · * dirty",
+	"Kg / Kp skills lockfile (global / project) · ↑ update available",
 }, "\n")
 
 type layout struct {
@@ -94,14 +99,32 @@ func (m *Model) View() string {
 				optionStart, optionEnd = window(d.selected, len(d.options), max(1, maxRows-4))
 			}
 			for i := optionStart; i < optionEnd; i++ {
-				o := d.options[i]
-				row := fmt.Sprintf("  %d. %s", i+1, o.label)
+				prefix := fmt.Sprintf("%d. ", i+1)
+				if d.marks != nil {
+					prefix = "[ ] "
+					if d.marks[i] {
+						prefix = "[x] "
+					}
+				}
+				note := ""
+				if i < len(d.notes) {
+					note = d.notes[i]
+				}
+				label := prefix + clip(d.options[i].label, width-6-ansi.StringWidth(prefix+note)) + note
+				row := "  " + label
 				if i == d.selected {
-					row = selection.Render(fmt.Sprintf("› %d. %s", i+1, o.label))
+					row = selection.Render("› " + label)
 				}
 				optLines = append(optLines, clip(row, width-4))
 			}
-			optLines = append(optLines, "", clip("j/k move · J/K scroll · Enter select · 1-9 pick · Esc cancel", width-4))
+			hint := "j/k move · J/K scroll · Enter select · 1-9 pick · Esc cancel"
+			if d.back != nil {
+				hint = "j/k move · J/K scroll · Enter select · 1-9 pick · Esc back"
+			}
+			if d.hint != "" {
+				hint = d.hint
+			}
+			optLines = append(optLines, "", clip(hint, width-4))
 			if len(detailLines)+len(optLines) > maxRows {
 				detailRows := max(1, maxRows-len(optLines))
 				start := max(0, min(d.offset, max(0, len(detailLines)-detailRows)))
@@ -112,10 +135,18 @@ func (m *Model) View() string {
 		} else {
 			lines = wrap(d.detail, width-4)
 			if d.submit != nil && !d.confirm {
-				lines = append(lines, clip("> "+inline(d.text)+"▏", width-4), "", "Enter confirm · Esc cancel · Ctrl+U clear")
+				hint := "Enter confirm · Esc cancel · Ctrl+U clear"
+				if d.back != nil {
+					hint = "Enter confirm · Esc back · Ctrl+U clear"
+				}
+				lines = append(lines, clip("> "+inline(d.text)+"▏", width-4), "", hint)
 			}
 			if d.submit == nil {
-				lines = append(lines, "", "j/k or Page Up/Down · Esc close")
+				hint := "j/k or Page Up/Down · Esc close"
+				if d.hint != "" {
+					hint = d.hint
+				}
+				lines = append(lines, "", hint)
 			}
 			start := min(d.offset, max(0, len(lines)-min(len(lines), maxRows)))
 			lines = lines[start:]
@@ -158,7 +189,7 @@ func (m *Model) View() string {
 	lines := m.previewLines()
 	offset := min(m.previewOffset, max(0, len(lines)-m.previewRows()))
 	right := box(title, lines[offset:], l.right, l.body, m.focus == previewPane)
-	hints := "lazyskill · m actions · ? help · a agents · s/S share · u save · U update · C check · q quit"
+	hints := "lazyskill · m actions · ? help · I install · s/S share · u save · U update · C check · q quit"
 	status := m.status
 	if status == "" {
 		status = "Ready · " + m.project
@@ -237,7 +268,7 @@ func (m *Model) skillRows(width, height int) []string {
 		if !m.loading && m.query != "" && height > 1 {
 			rows = append(rows, faint.Render(clip("Esc to clear filter", width)))
 		} else if !m.loading && m.query == "" && len(m.skills) == 0 {
-			for _, line := range []string{"n  Create a skill", "I  Install from Git", "m  Actions menu"} {
+			for _, line := range []string{"n  Create a skill", "I  Install Hub", "m  Actions menu"} {
 				if len(rows) < height {
 					rows = append(rows, faint.Render(clip(line, width)))
 				}
@@ -251,6 +282,10 @@ func (m *Model) skillRows(width, height int) []string {
 	for i := start; i < end; i++ {
 		skill := m.skills[m.matches[i]]
 		badges, linked := skillBadges(skill)
+		// Kg and Kp mark a skill the global or project skills lockfile manages.
+		if provenance := m.lockedProvenance(skill); provenance != nil {
+			badges += "K" + provenance.LockScope[:1]
+		}
 		dirty := ""
 		if m.dirty[skill.StorePath] {
 			dirty = "*"
@@ -370,7 +405,7 @@ func (m *Model) previewLines() []string {
 			"No skill selected",
 			"Get started:",
 			"  n  Create a new skill in the central store",
-			"  I  Install a skill from a Git repository",
+			"  I  Install Hub: search skills.sh, or add a URL or path",
 			"  m  Open contextual actions menu",
 			"  r  Rescan agent skill directories",
 			"Detected CLI agents: " + detected,
