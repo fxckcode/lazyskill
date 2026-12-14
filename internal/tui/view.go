@@ -28,8 +28,8 @@ var helpText = strings.Join([]string{
 	"Enter / Esc           Leave filter; Esc again clears it",
 	"g                     Switch between global and project",
 	"a                     Toggle all supported agents",
-	"Space / s             Share or unshare the selected agent",
-	"S                     Batch share or unshare in active scope",
+	"Space / s             Toggle agent sharing or open guided sharing",
+	"S                     Open guided share or unshare menu",
 	"i                     Import and link the selected skill",
 	"I / U                 Install from Git / update from upstream",
 	"n / R / x             Create / rename / delete a stored skill",
@@ -78,14 +78,27 @@ func (m *Model) View() string {
 		d := m.dialog
 		width := min(m.width-4, 76)
 		lines := wrap(d.detail, width-4)
-		if d.submit != nil && !d.confirm {
+		if len(d.options) > 0 {
+			lines = append(lines, "")
+			for i, o := range d.options {
+				row := fmt.Sprintf("  %d. %s", i+1, o.label)
+				if i == d.selected {
+					row = selection.Render(fmt.Sprintf("› %d. %s", i+1, o.label))
+				}
+				lines = append(lines, row)
+			}
+			lines = append(lines, "", "j/k move · Enter select · 1-9 quick pick · Esc cancel")
+		} else if d.submit != nil && !d.confirm {
 			lines = append(lines, clip("> "+inline(d.text)+"▏", width-4), "", "Enter confirm · Esc cancel · Ctrl+U clear")
 		}
-		if d.submit == nil {
+		if d.submit == nil && len(d.options) == 0 {
 			lines = append(lines, "", "j/k or Page Up/Down · Esc close")
 		}
 		rows := min(len(lines), m.height-5)
 		start := min(d.offset, max(0, len(lines)-rows))
+		if len(d.options) > 0 && len(lines) > rows {
+			start = max(0, len(lines)-rows)
+		}
 		overlay := box(inline(d.title), lines[start:], width, rows+3, true)
 		return lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center, overlay)
 	}

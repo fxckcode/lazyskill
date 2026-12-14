@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -150,11 +151,16 @@ func TestAdoptShareUnshareAndScope(t *testing.T) {
 	m := testModel(home, project, storage)
 	m.Update(tea.WindowSizeMsg{Width: 112, Height: 36})
 
-	press(m, "2", "s")
-	if !strings.Contains(m.status, "before sharing") {
-		t.Fatalf("unimported share status = %q", m.status)
+	press(m, "s")
+	if m.dialog == nil || !m.dialog.confirm {
+		t.Fatal("expected import confirmation")
 	}
-	press(m, "i")
+	press(m, "y")
+	if m.dialog == nil || !strings.HasPrefix(m.dialog.title, "Share ·") {
+		t.Fatal("expected guided share after import")
+	}
+	special(m, tea.KeyEsc)
+	press(m, "2")
 	stored := filepath.Join(storage.Path, "guide", "SKILL.md")
 	if dest, err := os.Readlink(source); err != nil || dest != stored {
 		t.Fatalf("adopted Markdown link = %q, %v", dest, err)
@@ -175,6 +181,10 @@ func TestAdoptShareUnshareAndScope(t *testing.T) {
 		t.Fatal("sharing did not refresh linked agent and scope badges")
 	}
 	press(m, "s")
+	if m.dialog == nil || m.dialog.title != "Unshare shared path" {
+		t.Fatal("expected shared path confirmation")
+	}
+	press(m, "y")
 	if _, err := os.Lstat(shared); !os.IsNotExist(err) {
 		t.Fatalf("unshare did not remove the project link: %v", err)
 	}
@@ -638,5 +648,106 @@ func TestDetectedAgentsSelectionAndFallback(t *testing.T) {
 	m.Update(scanResult{id: 1, detected: replacement, dirty: map[string]bool{}})
 	if m.cursor[agentsPane] != 0 || m.selectedAgent().Agent.ID != "claude" {
 		t.Fatal("rescan did not clamp selection")
+	}
+}
+
+func TestShareUnimportedRequiresConfirmation(t *testing.T) {
+	home, project, storage := newTestPaths(t)
+	source := filepath.Join(home, ".claude/skills/guide.md")
+	writeSkill(t, source, "# Guide")
+	m := testModel(home, project, storage)
+	press(m, "s")
+	if m.dialog == nil || !m.dialog.confirm || !strings.Contains(m.dialog.title, "Import & share") {
+		t.Fatal("expected import and share confirmation")
+	}
+	press(m, "n")
+	if _, err := os.Lstat(storage.Path); !os.IsNotExist(err) {
+		t.Fatalf("cancel changed store: %v", err)
+	}
+}
+
+func TestShareDialogOptionsAndResults(t *testing.T) {
+	home, project, storage := newTestPaths(t)
+	source := filepath.Join(home, ".claude/skills/guide.md")
+	writeSkill(t, source, "# Guide")
+	m := testModel(home, project, storage)
+	m.detect = func(home, project string) []agents.DetectedAgent { return agents.DetectWith(home, project, nil) }
+	deliver(m, m.refresh()())
+	press(m, "s", "y")
+	if m.dialog == nil || !strings.Contains(m.dialog.detail, "Claude") || !strings.Contains(m.dialog.detail, "Shared path:") {
+		t.Fatalf("missing detected agents or shared path: %+v", m.dialog)
+	}
+	if !strings.Contains(m.dialog.options[0].label, "detected agents") {
+		t.Fatal("detected share is not first")
+	}
+	last := len(m.dialog.options)
+	press(m, fmt.Sprint(last))
+	if m.scope != agents.Project || m.dialog == nil || !strings.Contains(m.dialog.title, "project") {
+		t.Fatal("scope switch did not reopen dialog")
+	}
+	special(m, tea.KeyEsc)
+	m.update(operationResult{text: "Shared guide", resultsTitle: "guide", results: []store.LinkResult{{Agent: "claude", Status: "linked"}, {Agent: "codex", Error: "local copy"}}})
+	if !m.failed || m.dialog == nil || !strings.Contains(m.dialog.detail, "claude: [ok]") || !strings.Contains(m.dialog.detail, "codex: [error]") {
+		t.Fatal("partial results not reported")
+	}
+}
+
+func TestGuidedBatchShareConflictAndAllSupported(t *testing.T) {
+	t.Setenv("APPDATA", "")
+	home, project, storage := newTestPaths(t)
+	if _, err := storage.CreateSkill("guide", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(project, ".claude"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	cursorSkill := filepath.Join(project, ".cursor", "skills", "guide", "SKILL.md")
+	writeSkill(t, cursorSkill, "local cursor copy")
+
+	m := testModel(home, project, storage)
+	m.detect = func(home, project string) []agents.DetectedAgent { return agents.DetectWith(home, project, nil) }
+	deliver(m, m.refresh()())
+
+	press(m, "g", "S")
+	if m.dialog == nil || !strings.Contains(m.dialog.detail, "Local copies preserved (not overwritten): Cursor") {
+		t.Fatalf("missing local copy conflict preview: %+v", m.dialog)
+	}
+
+	press(m, "1")
+	if !m.failed || m.dialog == nil || !strings.Contains(m.dialog.title, "Share results") {
+		t.Fatalf("expected share results dialog on partial failure: failed=%v dialog=%+v", m.failed, m.dialog)
+	}
+	if !strings.Contains(m.dialog.detail, "claude: [ok] linked") || !strings.Contains(m.dialog.detail, "cursor: [error]") {
+		t.Fatalf("unexpected share results detail:\n%s", m.dialog.detail)
+	}
+	if _, err := os.Readlink(filepath.Join(project, ".claude", "skills", "guide")); err != nil {
+		t.Fatalf("claude link missing after detected share: %v", err)
+	}
+	if data, err := os.ReadFile(cursorSkill); err != nil || string(data) != "local cursor copy" {
+		t.Fatalf("cursor local copy changed: %q, %v", data, err)
+	}
+
+	special(m, tea.KeyEsc)
+	press(m, "S", "3")
+	if _, err := os.Readlink(filepath.Join(project, ".pi", "skills", "guide")); err != nil {
+		t.Fatalf("undetected pi link missing after share-all: %v", err)
+	}
+	if data, err := os.ReadFile(cursorSkill); err != nil || string(data) != "local cursor copy" {
+		t.Fatalf("cursor local copy changed after share-all: %q, %v", data, err)
+	}
+}
+
+func TestImportAndShareOnSourceAgentDoesNotUnshare(t *testing.T) {
+	home, project, storage := newTestPaths(t)
+	source := filepath.Join(home, ".claude", "skills", "guide.md")
+	writeSkill(t, source, "# Guide")
+	m := testModel(home, project, storage)
+
+	press(m, "2", "s", "y")
+	if m.selectedSkill() == nil || !m.selectedSkill().InStore {
+		t.Fatalf("skill was not imported: %+v", m.selectedSkill())
+	}
+	if target, err := os.Readlink(source); err != nil || target != filepath.Join(storage.Path, "guide", "SKILL.md") {
+		t.Fatalf("source symlink missing or unshared: target=%q, err=%v", target, err)
 	}
 }

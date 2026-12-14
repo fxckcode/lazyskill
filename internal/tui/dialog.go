@@ -11,10 +11,18 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 
+	"github.com/fxckcode/lazyskill/internal/agents"
 	"github.com/fxckcode/lazyskill/internal/store"
 )
 
+type dialogOption struct {
+	label string
+	run   func() tea.Cmd
+}
+
 type dialog struct {
+	options             []dialogOption
+	selected            int
 	title, text, detail string
 	offset              int
 	confirm             bool
@@ -24,12 +32,37 @@ type dialog struct {
 type editorResult struct{ err error }
 type operationResult struct {
 	text            string
+	results         []store.LinkResult
+	resultsTitle    string
 	err             error
 	retryIncomplete func() tea.Cmd
 }
 
 func (m *Model) handleDialog(key tea.KeyMsg) tea.Cmd {
 	d := m.dialog
+	if len(d.options) > 0 {
+		switch key.String() {
+		case "esc":
+			m.dialog = nil
+		case "j", "down":
+			d.selected = min(d.selected+1, len(d.options)-1)
+		case "k", "up":
+			d.selected = max(d.selected-1, 0)
+		case "enter":
+			m.dialog = nil
+			return d.options[d.selected].run()
+		default:
+			k := key.String()
+			if len(k) == 1 && k[0] >= '1' && k[0] <= '9' {
+				i := int(k[0] - '1')
+				if i < len(d.options) {
+					m.dialog = nil
+					return d.options[i].run()
+				}
+			}
+		}
+		return nil
+	}
 	switch key.Type {
 	case tea.KeyEsc:
 		m.dialog = nil
@@ -163,22 +196,126 @@ func (m *Model) renameDialog() {
 	}}
 }
 
-func (m *Model) batchDialog() {
+func (m *Model) openShareFlow() {
 	skill := m.selectedSkill()
-	if skill == nil || !skill.InStore {
-		m.setStatus("No stored skill selected", nil)
+	if skill == nil {
+		m.setStatus("No skill selected", nil)
 		return
 	}
-	key, scope := storeKey(skill), m.scope
-	m.dialog = &dialog{title: "All agents · " + scope, detail: "Type share or unshare", submit: func(action string) tea.Cmd {
-		if action != "share" && action != "unshare" {
-			m.setStatus("Enter share or unshare", nil)
-			return nil
+	if !skill.InStore {
+		m.confirmImportShare(func(m *Model) tea.Cmd { m.shareDialog(); return nil })
+		return
+	}
+	m.shareDialog()
+}
+
+func (m *Model) confirmImportShare(next func(*Model) tea.Cmd) {
+	skill := m.selectedSkill()
+	if skill == nil || len(skill.Installations) == 0 {
+		m.setStatus("No installation to import", nil)
+		return
+	}
+	source := skill.Installations[0]
+	if m.focus == agentsPane {
+		if a := m.selectedAgent(); a != nil {
+			if i := installationFor(skill, a.ID, m.scope); i != nil {
+				source = *i
+			}
 		}
-		return m.perform(action+" "+key, func() error {
-			return m.store.SetAgentLinks(key, "all", scope, m.home, m.project, action == "unshare")
-		})
-	}}
+	}
+	if source.Broken {
+		m.setStatus("Cannot import a broken installation", nil)
+		return
+	}
+	name := source.AgentID
+	if a, ok := agents.AgentByID(source.AgentID); ok {
+		name = a.Name
+	}
+	m.dialog = &dialog{title: "Import & share " + skill.Name, confirm: true, detail: fmt.Sprintf("Source: %s (%s)\nImport into the central store (replacing its source with a managed link) and continue sharing? (y/n)", name, source.Scope), submit: func(string) tea.Cmd { m.afterScan = next; return m.importSkill() }}
+}
+
+func (m *Model) shareDialog() {
+	skill := m.selectedSkill()
+	if skill == nil || !skill.InStore {
+		return
+	}
+	key, name, scope := storeKey(skill), skill.Name, m.scope
+	lines := []string{}
+	locals := []string{}
+	for _, d := range m.detected {
+		if !d.Detected() {
+			continue
+		}
+		badge := "(cfg)"
+		if d.Status == agents.StatusInstalled {
+			badge = "(CLI)"
+		}
+		state := "[--]"
+		if i := installationFor(skill, d.Agent.ID, scope); i != nil {
+			state = "[local - preserved]"
+			if i.PointsToStore {
+				state = "[linked]"
+			}
+			if i.Broken {
+				state = "[broken]"
+			}
+			if !i.PointsToStore && !i.Broken {
+				locals = append(locals, d.Agent.Name)
+			}
+		} else if dir := d.Agent.SkillDir(m.home, m.project, scope); dir != "" {
+			if _, err := os.Lstat(filepath.Join(dir, key)); err == nil {
+				state = "[local - preserved]"
+				locals = append(locals, d.Agent.Name)
+			}
+		}
+		lines = append(lines, d.Agent.Name+" "+badge+" "+state)
+	}
+	if len(lines) == 0 {
+		lines = append(lines, "No CLI agents detected automatically.")
+	}
+	seen := map[string]bool{}
+	for _, a := range agents.Supported {
+		dir := a.SkillDir(m.home, m.project, scope)
+		others := agents.SharedConsumers(a.ID, m.home, m.project, scope)
+		if len(others) == 0 || seen[dir] {
+			continue
+		}
+		seen[dir] = true
+		names := []string{a.Name}
+		for _, o := range others {
+			names = append(names, o.Name)
+		}
+		rel, err := filepath.Rel(map[bool]string{true: m.home, false: m.project}[scope == agents.Global], dir)
+		if err != nil {
+			rel = dir
+		}
+		lines = append(lines, "Shared path: "+strings.Join(names, ", ")+" ("+filepath.ToSlash(rel)+")")
+	}
+	if len(locals) > 0 {
+		lines = append(lines, "Local copies preserved (not overwritten): "+strings.Join(locals, ", "))
+	}
+	run := func(remove, all bool) tea.Cmd {
+		action := "Shared"
+		if remove {
+			action = "Unshared"
+		}
+		m.busy = action + " " + name
+		return func() tea.Msg {
+			results, err := m.store.SetAgentLinksWithOptions(key, "all", scope, m.home, m.project, remove, store.LinkOptions{Detected: m.detected, IncludeUndetected: all})
+			return operationResult{text: action + " " + name, results: results, resultsTitle: name + " (" + scope + ")", err: err}
+		}
+	}
+	options := []dialogOption{}
+	if n := m.detectedCount(); n > 0 {
+		options = append(options, dialogOption{fmt.Sprintf("Share with detected agents (%d)", n), func() tea.Cmd { return run(false, false) }})
+	}
+	options = append(options, dialogOption{fmt.Sprintf("Unshare from %s scope", scope), func() tea.Cmd { return run(true, false) }}, dialogOption{fmt.Sprintf("Share with all supported agents (%d)", len(agents.Supported)), func() tea.Cmd { return run(false, true) }})
+	other := agents.Global
+	if scope == agents.Global {
+		other = agents.Project
+	}
+	options = append(options, dialogOption{"Switch scope to " + other, func() tea.Cmd { m.scope = other; m.shareDialog(); return nil }})
+	m.dialog = &dialog{title: "Share · " + name + " (" + scope + ")", detail: strings.Join(lines, "\n"), options: options}
 }
 
 func (m *Model) duplicateDialog() {

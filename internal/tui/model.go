@@ -2,6 +2,7 @@ package tui
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"time"
@@ -49,6 +50,7 @@ type Model struct {
 	cancel              context.CancelFunc
 	busy                string
 	selectNext          string
+	afterScan           func(*Model) tea.Cmd
 	baseHash, baseSkill string
 	previewCmd          tea.Cmd
 	previewCancel       context.CancelFunc
@@ -149,6 +151,7 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.id == m.scanID {
 			m.loading = false
 			if msg.err != nil {
+				m.afterScan = nil
 				m.setStatus("Scan failed", msg.err)
 			} else {
 				selected := m.selectedSkill()
@@ -176,6 +179,11 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					offset, hash = 0, ""
 				}
 				m.loadVersionsAt(hash, offset)
+				if m.afterScan != nil {
+					next := m.afterScan
+					m.afterScan = nil
+					return m, next(m)
+				}
 			}
 		}
 	case refreshTick:
@@ -197,8 +205,44 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m, nil
 		}
-		m.setStatus(msg.text, msg.err)
+		if msg.results != nil {
+			ok, failed := 0, 0
+			names := []string{}
+			lines := []string{}
+			for _, r := range msg.results {
+				if r.Error != "" {
+					failed++
+					lines = append(lines, r.Agent+": [error] "+r.Error)
+				} else {
+					ok++
+					names = append(names, r.Agent)
+					lines = append(lines, r.Agent+": [ok] "+r.Status)
+				}
+			}
+			if failed > 0 {
+				m.status = fmt.Sprintf("%s: %d ok, %d failed", msg.text, ok, failed)
+				m.failed = true
+				m.dialog = &dialog{title: "Share results · " + msg.resultsTitle, detail: strings.Join(lines, "\n")}
+			} else if msg.err != nil {
+				m.setStatus(msg.text, msg.err)
+			} else if ok == 0 {
+				m.setStatus(msg.text+": no managed links in "+m.scope, nil)
+			} else {
+				prep := "with"
+				if strings.HasPrefix(msg.text, "Unshared ") {
+					prep = "from"
+				}
+				noun := "agents"
+				if ok == 1 {
+					noun = "agent"
+				}
+				m.setStatus(fmt.Sprintf("%s %s %d %s (%s)", msg.text, prep, ok, noun, strings.Join(names, ", ")), nil)
+			}
+		} else {
+			m.setStatus(msg.text, msg.err)
+		}
 		if msg.err != nil {
+			m.afterScan = nil
 			m.selectNext = ""
 		}
 		return m, m.refresh()
@@ -369,13 +413,17 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.loadDiff()
 			}
 		case "S":
-			m.batchDialog()
+			m.openShareFlow()
 		case "r":
 			m.setStatus("Rescanned skills", nil)
 			return m, m.refresh()
 		case "s", " ":
 			if m.focus == agentsPane {
 				return m, m.toggleShare()
+			}
+			if m.focus == skillsPane && key == "s" {
+				m.openShareFlow()
+				return m, nil
 			}
 		case "enter", "c":
 			if m.focus == versionsPane {
@@ -736,8 +784,27 @@ func installationFor(skill *agents.Skill, agentID, scope string) *agents.Install
 
 func (m *Model) toggleShare() tea.Cmd {
 	skill := m.selectedSkill()
-	if skill == nil || !skill.InStore {
-		m.setStatus("Import a skill with i before sharing", nil)
+	if skill == nil {
+		m.setStatus("No skill selected", nil)
+		return nil
+	}
+	if !skill.InStore {
+		var targetID, targetName string
+		if target := m.selectedAgent(); target != nil {
+			targetID, targetName = target.ID, target.Name
+		}
+		targetScope := m.scope
+		m.confirmImportShare(func(m *Model) tea.Cmd {
+			if targetID != "" {
+				if refreshed := m.selectedSkill(); refreshed != nil {
+					if inst := installationFor(refreshed, targetID, targetScope); inst != nil && inst.PointsToStore {
+						m.setStatus("Imported and linked "+refreshed.Name+" for "+targetName, nil)
+						return nil
+					}
+				}
+			}
+			return m.toggleShare()
+		})
 		return nil
 	}
 	agent := m.selectedAgent()
@@ -752,6 +819,11 @@ func (m *Model) toggleShare() tea.Cmd {
 	boundary := agent.SkillBoundary(m.home, m.project, m.scope)
 	key, storage := storeKey(skill), m.store
 	installation := installationFor(skill, agent.ID, m.scope)
+	others := agents.SharedConsumers(agent.ID, m.home, m.project, m.scope)
+	names := []string{}
+	for _, o := range others {
+		names = append(names, o.Name)
+	}
 	if installation != nil {
 		if installation.Broken {
 			m.setStatus("Broken link; use D to inspect and repair it", nil)
@@ -762,9 +834,18 @@ func (m *Model) toggleShare() tea.Cmd {
 			return nil
 		}
 		path := installation.Path
-		return m.perform("Unshared "+skill.Name+" from "+agent.Name, func() error {
-			return storage.UnshareInstallation(key, path, boundary)
-		})
+		run := func() tea.Cmd {
+			return m.perform("Unshared "+skill.Name+" from "+agent.Name, func() error { return storage.UnshareInstallation(key, path, boundary) })
+		}
+		if len(names) > 0 {
+			m.dialog = &dialog{title: "Unshare shared path", confirm: true, detail: fmt.Sprintf("%s shares this path with %s. Unshare from all of them? (y/n)", agent.Name, strings.Join(names, ", ")), submit: func(string) tea.Cmd { return run() }}
+			return nil
+		}
+		return run()
 	}
-	return m.perform("Shared "+skill.Name+" with "+agent.Name, func() error { return storage.ShareToAgent(key, dir, boundary) })
+	action := "Shared " + skill.Name + " with " + agent.Name
+	if len(names) > 0 {
+		action += " (shared with " + strings.Join(names, ", ") + ")"
+	}
+	return m.perform(action, func() error { return storage.ShareToAgent(key, dir, boundary) })
 }
