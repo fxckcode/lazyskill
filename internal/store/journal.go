@@ -249,10 +249,10 @@ func (s *Store) recoverMutation() error {
 		}
 		for full, raw := range j.Links {
 			if committed {
-				if registry[full] == j.Key {
-					delete(registry, full)
+				if registry.links[full] == j.Key {
+					delete(registry.links, full)
 					if j.Next != "" {
-						registry[full] = j.Next
+						registry.links[full] = j.Next
 					}
 				}
 				continue
@@ -278,7 +278,7 @@ func (s *Store) recoverMutation() error {
 			}
 		}
 		if committed {
-			if err := s.writeMetadata(registryFile, registry); err != nil {
+			if err := s.saveRegistry(registry); err != nil {
 				return err
 			}
 		}

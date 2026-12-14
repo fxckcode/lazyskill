@@ -2,6 +2,7 @@ package tui
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -22,8 +23,9 @@ type dialog struct {
 
 type editorResult struct{ err error }
 type operationResult struct {
-	text string
-	err  error
+	text            string
+	err             error
+	retryIncomplete func() tea.Cmd
 }
 
 func (m *Model) handleDialog(key tea.KeyMsg) tea.Cmd {
@@ -140,7 +142,9 @@ func (m *Model) deleteDialog() {
 	key := storeKey(skill)
 	m.dialog = &dialog{title: "Delete skill", detail: fmt.Sprintf("Delete %s from store and unlink its agents? (y/n)", skill.Name), confirm: true,
 		submit: func(string) tea.Cmd {
-			return m.perform("Delete "+key, func() error { return m.store.DeleteSkill(key, m.home, m.project) })
+			return m.performKeyChange("Delete "+key, "", func(force bool) error {
+				return m.store.DeleteSkillWithOptions(key, m.home, m.project, force)
+			})
 		}}
 }
 
@@ -153,8 +157,9 @@ func (m *Model) renameDialog() {
 	key := storeKey(skill)
 	m.dialog = &dialog{title: "New skill name", text: key, submit: func(name string) tea.Cmd {
 		name = strings.TrimSpace(name)
-		m.selectNext = filepath.Join(m.store.Path, name)
-		return m.perform("Rename "+key, func() error { return m.store.RenameSkill(key, name, m.home, m.project) })
+		return m.performKeyChange("Rename "+key, filepath.Join(m.store.Path, name), func(force bool) error {
+			return m.store.RenameSkillWithOptions(key, name, m.home, m.project, force)
+		})
 	}}
 }
 
@@ -211,7 +216,7 @@ func (m *Model) showDoctor(issues []store.DoctorIssue, err error) {
 		m.dialog = &dialog{title: "Doctor", detail: "No issues found"}
 		return
 	}
-	details := []string{"Remove broken links into the store? (y/n)", ""}
+	details := []string{"Repair store issues and remove broken managed links? (y/n)", ""}
 	for _, issue := range issues {
 		details = append(details, issue.Kind+" · "+issue.Path, issue.Detail)
 	}
@@ -319,5 +324,20 @@ func EditorCommand(path string) (*exec.Cmd, error) {
 
 func (m *Model) perform(action string, job func() error) tea.Cmd {
 	m.busy = action
-	return func() tea.Msg { return operationResult{action, job()} }
+	return func() tea.Msg { return operationResult{text: action, err: job()} }
+}
+
+func (m *Model) performKeyChange(action, selectPath string, job func(bool) error) tea.Cmd {
+	m.selectNext = selectPath
+	m.busy = action
+	return func() tea.Msg {
+		result := operationResult{text: action, err: job(false)}
+		if errors.Is(result.err, store.ErrIncompleteRegistry) {
+			result.retryIncomplete = func() tea.Cmd {
+				m.selectNext = selectPath
+				return m.perform(action, func() error { return job(true) })
+			}
+		}
+		return result
+	}
 }

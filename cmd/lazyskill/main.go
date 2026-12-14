@@ -50,7 +50,7 @@ func run(args []string, stdout, stderr io.Writer) error {
 	flags.StringVar(&opts.scope, "scope", agents.Global, "sharing scope (global or project)")
 	flags.BoolVar(&opts.keepCopy, "keep-copy", false, "do not replace the imported source with a link")
 	flags.BoolVar(&opts.fix, "fix", false, "remove broken links into the store")
-	flags.BoolVar(&opts.force, "force", false, "rename even if registered links could not be found")
+	flags.BoolVar(&opts.force, "force", false, "rename or delete despite warnings about potentially dangling links")
 	flags.BoolVar(&opts.upstream, "upstream", false, "merge changes from the installed Git upstream")
 	ordered := interspersed(flags, args)
 	flags.Usage = func() {

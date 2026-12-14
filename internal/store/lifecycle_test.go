@@ -331,12 +331,12 @@ func TestCorruptRegistryBlocksImportAndDoctorCanRecover(t *testing.T) {
 		t.Fatalf("repair = %+v, %v", fixed, err)
 	}
 	assertContent(t, filepath.Join(s.Path, registryBackup), corrupt)
-	assertContent(t, path, "{}\n")
+	assertContent(t, path, "{\"incomplete\":true}\n")
 	if err := s.ImportSkill("guide", source, true); err != nil {
 		t.Fatal(err)
 	}
-	if issues := s.MetadataIssues(); len(issues) != 0 {
-		t.Fatalf("repair left metadata issues: %+v", issues)
+	if issues := s.MetadataIssues(); len(issues) != 1 || !strings.Contains(issues[0].Detail, "incomplete") {
+		t.Fatalf("expected only the incomplete registry warning: %+v", issues)
 	}
 }
 

@@ -77,16 +77,8 @@ func (s *Store) ensureInit() error {
 	if err := s.snapshotAttributes(); err != nil {
 		return err
 	}
-	exclude := filepath.Join(s.Path, ".git", "info", "exclude")
-	data, err := os.ReadFile(exclude)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := s.excludeMetadata(); err != nil {
 		return err
-	}
-	const excludes = "/.lazyskill-links.json\n/.lazyskill-links.json.bak\n/.lazyskill-journal.json\n/.lazyskill-meta-*"
-	if !strings.Contains(string(data), excludes) {
-		if err := os.WriteFile(exclude, append(data, []byte("\n"+excludes+"\n")...), 0600); err != nil {
-			return err
-		}
 	}
 	for _, setting := range [][2]string{{"user.name", "lazyskill"}, {"user.email", "lazyskill@local"}} {
 		values, err := s.git("config", "--local", "--get", setting[0])

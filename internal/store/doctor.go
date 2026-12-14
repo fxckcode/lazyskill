@@ -20,8 +20,10 @@ type DoctorIssue struct {
 
 func (s *Store) MetadataIssues() []DoctorIssue {
 	issues := []DoctorIssue{}
-	if _, err := s.readLinks(); err != nil {
+	if registry, err := s.readLinks(); err != nil {
 		issues = append(issues, DoctorIssue{Kind: "registry", Path: filepath.Join(s.Path, registryFile), Detail: err.Error() + "; run doctor --fix"})
+	} else if registry.incomplete {
+		issues = append(issues, DoctorIssue{Kind: "registry", Path: filepath.Join(s.Path, registryFile), Detail: ErrIncompleteRegistry.Error() + "; verify managed links across all projects before clearing the incomplete flag"})
 	}
 	path := filepath.Join(s.Path, journalFile)
 	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
@@ -83,10 +85,11 @@ func (s *Store) Repair(home, project string) (fixed []DoctorIssue, err error) {
 	fixed = []DoctorIssue{}
 	err = s.withLock(func() error {
 		if _, err := s.readLinks(); errors.Is(err, errCorruptRegistry) {
-			if err := s.resetCorruptRegistry(); err != nil {
+			detail, err := s.repairCorruptRegistry()
+			if err != nil {
 				return err
 			}
-			fixed = append(fixed, DoctorIssue{Kind: "registry", Path: filepath.Join(s.Path, registryFile), Detail: "Reset corrupt registry; original saved to " + registryBackup})
+			fixed = append(fixed, DoctorIssue{Kind: "registry", Path: filepath.Join(s.Path, registryFile), Detail: detail})
 		} else if err != nil {
 			return err
 		}
@@ -117,7 +120,7 @@ func (s *Store) Repair(home, project string) (fixed []DoctorIssue, err error) {
 				continue
 			}
 			full := filepath.Join(parent, filepath.Base(issue.Path))
-			key, owned := registry[full]
+			key, owned := registry.links[full]
 			if !owned {
 				continue
 			}

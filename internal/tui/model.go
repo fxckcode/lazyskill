@@ -179,6 +179,15 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, m.refresh()
 	case operationResult:
 		m.busy = ""
+		if msg.retryIncomplete != nil {
+			m.selectNext = ""
+			m.dialog = &dialog{
+				title: "Incomplete link registry", confirm: true,
+				detail: "Links in other projects may become dangling.\n" + msg.text + " anyway? (y/n)",
+				submit: func(string) tea.Cmd { return msg.retryIncomplete() },
+			}
+			return m, nil
+		}
 		m.setStatus(msg.text, msg.err)
 		if msg.err != nil {
 			m.selectNext = ""

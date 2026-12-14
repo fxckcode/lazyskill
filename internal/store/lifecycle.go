@@ -127,7 +127,11 @@ func (s *Store) rollbackNew(name string, cause error) error {
 }
 
 func (s *Store) DeleteSkill(name, home, project string) error {
-	return s.changeKey(name, "", home, project, false)
+	return s.DeleteSkillWithOptions(name, home, project, false)
+}
+
+func (s *Store) DeleteSkillWithOptions(name, home, project string, force bool) error {
+	return s.changeKey(name, "", home, project, force)
 }
 
 func (s *Store) RenameSkill(old, next, home, project string) error {
@@ -138,7 +142,7 @@ func (s *Store) RenameSkillWithOptions(old, next, home, project string, force bo
 	if err := validateName(next); err != nil {
 		return err
 	}
-	return s.changeKey(old, next, home, project, !force)
+	return s.changeKey(old, next, home, project, force)
 }
 
 func (s *Store) DuplicateSkill(src, dst string) (string, error) {
@@ -284,7 +288,7 @@ func replaceManifest(path string, content []byte, mode os.FileMode) error {
 	return os.Rename(tmp.Name(), path)
 }
 
-func (s *Store) changeKey(old, next, home, project string, requireCurrentLinks bool) error {
+func (s *Store) changeKey(old, next, home, project string, force bool) error {
 	if err := validateName(old); err != nil {
 		return err
 	}
@@ -303,7 +307,14 @@ func (s *Store) changeKey(old, next, home, project string, requireCurrentLinks b
 			}
 			return fmt.Errorf("skill %s has unsaved changes; save a snapshot first", old)
 		}
-		links, err := s.links(old, home, project, requireCurrentLinks)
+		registry, err := s.readLinks()
+		if err != nil {
+			return err
+		}
+		if registry.incomplete && !force {
+			return fmt.Errorf("%w; verify the links or pass --force to proceed", ErrIncompleteRegistry)
+		}
+		links, err := s.links(old, home, project, registry, next != "" && !force)
 		if err != nil {
 			return err
 		}
@@ -391,7 +402,7 @@ type managedLink struct {
 	manifest        bool
 }
 
-func (s *Store) links(name, home, project string, requireCurrent bool) (links []managedLink, retErr error) {
+func (s *Store) links(name, home, project string, registry linkRegistry, requireCurrent bool) (links []managedLink, retErr error) {
 	skills, err := agents.Scan(home, project, s.Path)
 	if err != nil {
 		return nil, err
@@ -404,12 +415,8 @@ func (s *Store) links(name, home, project string, requireCurrent bool) (links []
 			}
 		}
 	}()
-	registry, err := s.readLinks()
-	if err != nil {
-		return links, err
-	}
 	var stale []string
-	for full, key := range registry {
+	for full, key := range registry.links {
 		if key != name {
 			continue
 		}

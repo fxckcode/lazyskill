@@ -97,6 +97,90 @@ func TestListReportsStoreMetadataWithoutChangingJSON(t *testing.T) {
 	}
 }
 
+func TestDoctorCorruptRegistryAcrossProjects(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("USERPROFILE", t.TempDir())
+	for _, snapshot := range []string{"valid", "missing", "corrupt"} {
+		t.Run(snapshot, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "store")
+			projectA, projectB := t.TempDir(), t.TempDir()
+			command := func(project string, args ...string) error {
+				return run(append(args, "--dir", project, "--store", path), io.Discard, io.Discard)
+			}
+			mustRun := func(project string, args ...string) {
+				t.Helper()
+				if err := command(project, args...); err != nil {
+					t.Fatalf("%v: %v", args, err)
+				}
+			}
+			mustRun(projectA, "create", "guide")
+			mustRun(projectB, "share", "guide", "--agent", "cursor", "--scope", "project")
+			registry := filepath.Join(path, ".lazyskill-links.json")
+			lkg := registry + ".lkg"
+			original, err := os.ReadFile(registry)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if data, err := os.ReadFile(lkg); err != nil || !bytes.Equal(data, original) {
+				t.Fatalf("snapshot does not match saved registry: %s, %v", data, err)
+			}
+			const corrupt = "{broken"
+			if err := os.WriteFile(registry, []byte(corrupt), 0600); err != nil {
+				t.Fatal(err)
+			}
+			switch snapshot {
+			case "missing":
+				if err := os.Remove(lkg); err != nil {
+					t.Fatal(err)
+				}
+			case "corrupt":
+				if err := os.WriteFile(lkg, []byte("{\"incomplete\":null}"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			mustRun(projectA, "doctor", "--fix")
+			if data, err := os.ReadFile(registry + ".bak"); err != nil || string(data) != corrupt {
+				t.Fatalf("corrupt registry backup = %q, %v", data, err)
+			}
+			link := filepath.Join(projectB, ".cursor", "skills", "guide")
+			if snapshot == "valid" {
+				if data, err := os.ReadFile(registry); err != nil || !bytes.Equal(data, original) {
+					t.Fatalf("registry did not restore B's link: %s, %v", data, err)
+				}
+				mustRun(projectA, "rename", "guide", "renamed")
+				if data, err := os.ReadFile(filepath.Join(link, "SKILL.md")); err != nil || !strings.Contains(string(data), "name: renamed") {
+					t.Fatalf("B's link did not follow rename: %q, %v", data, err)
+				}
+				if data, err := os.ReadFile(lkg); err != nil || !strings.Contains(string(data), `:"renamed"`) {
+					t.Fatalf("snapshot did not follow rename: %s, %v", data, err)
+				}
+				return
+			}
+			for _, args := range [][]string{{"rename", "guide", "renamed"}, {"delete", "guide"}} {
+				if err := command(projectA, args...); err == nil || !strings.Contains(err.Error(), "link registry is incomplete") || !strings.Contains(err.Error(), "--force") {
+					t.Fatalf("%v should refuse with a warning: %v", args, err)
+				}
+			}
+			if _, err := os.Stat(filepath.Join(link, "SKILL.md")); err != nil {
+				t.Fatalf("refused operations broke B's link: %v", err)
+			}
+			mustRun(projectA, "rename", "guide", "renamed", "--force")
+			if err := command(projectA, "delete", "renamed"); err == nil || !strings.Contains(err.Error(), "link registry is incomplete") {
+				t.Fatalf("forced rename lost the incomplete guard: %v", err)
+			}
+			mustRun(projectA, "delete", "renamed", "--force")
+			if _, err := os.Stat(filepath.Join(path, "renamed")); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("forced delete left the skill: %v", err)
+			}
+			for _, file := range []string{registry, lkg} {
+				if data, err := os.ReadFile(file); err != nil || string(data) != "{\"incomplete\":true}\n" {
+					t.Fatalf("%s lost incomplete state: %q, %v", file, data, err)
+				}
+			}
+		})
+	}
+}
+
 func TestVersion(t *testing.T) {
 	t.Setenv("HOME", "")
 	var output bytes.Buffer

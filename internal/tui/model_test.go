@@ -436,6 +436,48 @@ func TestUndoAndDuplicateDialogs(t *testing.T) {
 	}
 }
 
+func TestIncompleteRegistryRequiresExplicitConfirmation(t *testing.T) {
+	for _, action := range []string{"R", "x"} {
+		t.Run(action, func(t *testing.T) {
+			home, project, storage := newTestPaths(t)
+			skillPath, err := storage.CreateSkill("guide", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeSkill(t, filepath.Join(storage.Path, ".lazyskill-links.json"), `{"incomplete":true}`)
+			m := testModel(home, project, storage)
+			begin := func() {
+				press(m, action)
+				if action == "R" {
+					special(m, tea.KeyCtrlU)
+					press(m, "renamed")
+					special(m, tea.KeyEnter)
+				} else {
+					press(m, "y")
+				}
+				if m.dialog == nil || !m.dialog.confirm || !strings.Contains(m.dialog.detail, "other projects may become dangling") {
+					t.Fatal("missing explicit warning and confirmation")
+				}
+			}
+			begin()
+			press(m, "n")
+			if _, err := os.Stat(skillPath); err != nil {
+				t.Fatalf("cancel modified the skill: %v", err)
+			}
+			begin()
+			press(m, "y")
+			if _, err := os.Stat(skillPath); !os.IsNotExist(err) {
+				t.Fatalf("confirmed operation did not remove the old path: %v", err)
+			}
+			if action == "R" {
+				if skill := m.selectedSkill(); skill == nil || skill.Name != "renamed" {
+					t.Fatal("renamed skill not selected")
+				}
+			}
+		})
+	}
+}
+
 func TestStoreQueriesAreDeferredAndCancelable(t *testing.T) {
 	home, project, storage := newTestPaths(t)
 	if _, err := storage.CreateSkill("guide", ""); err != nil {

@@ -42,14 +42,14 @@ never initialize a Git store.
 | `import <path> [--name <key>] [--keep-copy]` | Adopt a local Markdown file or skill directory; never overwrite an existing store key |
 | `install <git-url> [--name <key>] [--ref <branch/tag/commit>]` | Install a Git repository with a root `SKILL.md`; a commit or tag pins the install |
 | `create <key> [--description <text>]`, `edit <skill-or-path>` | Create a starter skill or open the file in `$VISUAL` / `$EDITOR` |
-| `rename <key> <new-key> [--force]`, `delete <key>` | Move or remove a skill and update or remove its managed agent links. Rename refuses stale links unless `--force` is given. |
+| `rename <key> <new-key> [--force]`, `delete <key> [--force]` | Move or remove a skill and update or remove its managed agent links. Both refuse an incomplete registry unless forced; rename also refuses stale registered links. |
 | `duplicate <key> <new-key>` | Copy a stored skill under a new manifest name and save its initial snapshot |
 | `share <key> --agent <id\|all> [--scope global\|project]` | Link a skill to one agent or all agents |
 | `unshare <key> --agent <id\|all> [--scope global\|project]` | Remove managed links without removing local copies |
 | `update <key> [--message <text>]`, `update <key> --upstream` | Save a local snapshot or merge a Git update without touching the store on a conflict |
 | `history <key>`, `diff <key> [<from> [<to>]]` | Show versions, working changes, a commit patch, or a diff between two versions |
 | `restore <key> <commit>` / `checkout <key> <commit>` | Restore a saved snapshot with a new commit; works after a delete |
-| `doctor [--fix]` | Check store and installation health. With `--fix`, recover interrupted operations, back up and reset a corrupt link registry, and remove only owned broken links. |
+| `doctor [--fix]` | Check store and installation health. With `--fix`, recover interrupted operations, restore a corrupt registry from its last-known-good snapshot if available, and remove only owned broken links. |
 | `version` | Print the build version |
 
 The default store is `~/.local/share/lazyskill/store`. To start, select a skill
@@ -57,6 +57,14 @@ and press `i` to import it. Then open Agents, select an agent, pick global or
 project scope with `g`, and press Space to share. Edit the stored skill or any
 linked copy and press `u` to save a version. Restore is blocked while the skill
 has unsaved changes.
+
+If no valid snapshot exists, `doctor --fix` marks the registry incomplete.
+Lazyskill cannot verify projects it does not know about. Before clearing
+`"incomplete":true`, close Lazyskill, verify managed symlinks in **all**
+projects and global agent directories, and rebuild both
+`.lazyskill-links.json` and `.lazyskill-links.json.lkg` with the verified
+absolute link paths as keys and their store keys as values. Use `--force`
+only if you accept that unrecorded links may become dangling.
 
 ## Supported agents
 

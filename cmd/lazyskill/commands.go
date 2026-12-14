@@ -23,7 +23,7 @@ type commandOptions struct {
 var commandUsage = map[string]string{
 	"list": "", "show": "<key|path>", "edit": "<key|path>", "version": "",
 	"import": "<path> [--name KEY] [--keep-copy]", "install": "<url> [--name KEY] [--ref REF]",
-	"create": "<key> [--description TEXT]", "rename": "<old-key> <new-key> [--force]", "delete": "<key>", "duplicate": "<key> <new-key>",
+	"create": "<key> [--description TEXT]", "rename": "<old-key> <new-key> [--force]", "delete": "<key> [--force]", "duplicate": "<key> <new-key>",
 	"share": "<key> --agent ID|all [--scope global|project]", "unshare": "<key> --agent ID|all [--scope global|project]",
 	"update": "<key> [--message TEXT | --upstream]", "history": "<key>", "diff": "<key> [<from> [<to>]]",
 	"checkout": "<key> <commit>", "restore": "<key> <commit>", "doctor": "[--fix]",
@@ -42,8 +42,8 @@ func (o commandOptions) run(command string, args []string, home, project string,
 	if len(args) < limit[0] || len(args) > limit[1] {
 		return usageError{fmt.Errorf("wrong number of arguments for %s (try --help)", command)}
 	}
-	if o.force && command != "rename" {
-		return usageError{errors.New("--force is only supported by rename")}
+	if o.force && command != "rename" && command != "delete" {
+		return usageError{errors.New("--force is only supported by rename and delete")}
 	}
 	encode := json.NewEncoder(out)
 	writeText := func(key, text string) error {
@@ -147,7 +147,7 @@ func (o commandOptions) run(command string, args []string, home, project string,
 		}
 		return writeText("path", path)
 	case "delete":
-		err = storage.DeleteSkill(name, home, project)
+		err = storage.DeleteSkillWithOptions(name, home, project, o.force)
 	case "share", "unshare":
 		if o.agent == "" {
 			return usageError{errors.New("specify --agent ID or --agent all")}
