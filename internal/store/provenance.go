@@ -1,7 +1,9 @@
 package store
 
 import (
+	"cmp"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 
@@ -192,6 +194,80 @@ func resolvesTo(path string, want os.FileInfo) bool {
 	}
 	info, err := os.Stat(filepath.Dir(resolved))
 	return err == nil && os.SameFile(info, want)
+}
+
+// lockedUpstream returns the Git source a skills lockfile records for the skill
+// folder at sourcePath.
+func lockedUpstream(home, project, sourcePath string) (Upstream, bool) {
+	folder, err := filepath.Abs(sourcePath)
+	if err != nil {
+		return Upstream{}, false
+	}
+	if info, err := os.Stat(folder); err != nil || !info.IsDir() {
+		return Upstream{}, false
+	}
+	skill, err := agents.ReadSkillPath(folder)
+	if err != nil {
+		return Upstream{}, false
+	}
+	// A lockfile only describes installations of its scope, so name the scopes
+	// whose agent directories hold the folder.
+	var installations []agents.Installation
+	if parent, err := resolvedInfo(filepath.Dir(folder)); err == nil {
+		for _, scope := range []string{agents.Project, agents.Global} {
+			for _, agent := range agents.Supported {
+				dir := agent.SkillDir(home, project, scope)
+				if dir == "" {
+					continue
+				}
+				if info, err := resolvedInfo(dir); err == nil && os.SameFile(info, parent) {
+					installations = append(installations, agents.Installation{AgentID: agent.ID, Scope: scope, Path: folder})
+					break
+				}
+			}
+		}
+	}
+	if len(installations) != 0 {
+		skill.Installations = installations
+	}
+	entry := LoadLockSnapshot(home, project).ProvenanceFor(home, project, skill)
+	if entry.LockScope == "" {
+		return Upstream{}, false
+	}
+	switch entry.SourceType {
+	case SourceGitHub, SourceGitLab, SourceGit:
+	default:
+		return Upstream{}, false
+	}
+	location := entry.SourceURL
+	if location == "" && entry.SourceType == SourceGitHub {
+		if parsed, err := ParseSource("https://github.com/" + entry.Source); err == nil && parsed.Source == entry.Source {
+			location = parsed.URL
+		}
+	}
+	// A relative path would depend on the working directory.
+	if !filepath.IsAbs(location) && !strings.HasPrefix(location, "https://") &&
+		!strings.HasPrefix(location, "ssh://") && !strings.HasPrefix(location, "git@") {
+		return Upstream{}, false
+	}
+	remote, err := gitRemote(location)
+	if err != nil {
+		return Upstream{}, false
+	}
+	skillPath := strings.ReplaceAll(entry.SkillPath, `\`, "/")
+	if !strings.EqualFold(path.Base(skillPath), "SKILL.md") {
+		skillPath = path.Join(skillPath, "SKILL.md")
+	}
+	if skillPath, err = cleanSubpath(skillPath); err != nil {
+		return Upstream{}, false
+	}
+	return Upstream{
+		URL: remote, Ref: entry.Ref, Commit: entry.Commit,
+		Pinned: refSuffix.MatchString(entry.Ref) || commitSuffix.MatchString(entry.Ref),
+		Source: entry.Source, SourceType: entry.SourceType,
+		SkillPath: skillPath, SkillName: cmp.Or(entry.SkillName, skill.Name),
+		FolderHash: entry.FolderHash, ComputedHash: entry.ComputedHash,
+	}, true
 }
 
 // linksIntoCanonical reports whether a link resolves to a direct child of the

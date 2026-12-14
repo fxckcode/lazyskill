@@ -15,6 +15,7 @@ import (
 	"github.com/charmbracelet/lipgloss"
 
 	"github.com/fxckcode/lazyskill/internal/agents"
+	"github.com/fxckcode/lazyskill/internal/skillslock"
 	"github.com/fxckcode/lazyskill/internal/store"
 )
 
@@ -1329,5 +1330,30 @@ func TestInfoTabShowsVersionAndProvenance(t *testing.T) {
 	if lines := strings.Join(info("locked"), "\n"); !strings.Contains(lines, "Lock warning: invalid skills lockfile") ||
 		!strings.Contains(lines, "Managed by: local (unmanaged)") {
 		t.Fatalf("corrupt lockfile:\n%s", lines)
+	}
+}
+
+func TestImportInheritsSkillsLockSource(t *testing.T) {
+	home, project, storage := newTestPaths(t)
+	t.Setenv("XDG_STATE_HOME", "")
+	writeSkill(t, filepath.Join(home, ".agents", "skills", "guide", "SKILL.md"), "---\nname: guide\n---\n")
+	err := skillslock.UpsertGlobalLockEntries(home, map[string]skillslock.GlobalLockEntry{"guide": {
+		Source: "own/repo", SourceType: "github", SkillPath: "skills/guide/SKILL.md",
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lock, err := os.ReadFile(skillslock.GlobalLockPath(home))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := testModel(home, project, storage)
+	press(m, "i")
+	source, err := storage.Upstream("guide")
+	if err != nil || source.URL != "https://github.com/own/repo.git" || source.SkillPath != "skills/guide/SKILL.md" || source.ComputedHash == "" {
+		t.Fatalf("source = %+v, %v (status %q)", source, err, m.status)
+	}
+	if after, err := os.ReadFile(skillslock.GlobalLockPath(home)); err != nil || string(after) != string(lock) {
+		t.Fatalf("lockfile changed: %v", err)
 	}
 }

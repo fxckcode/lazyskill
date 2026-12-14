@@ -945,8 +945,10 @@ func (m *Model) importSkill() tea.Cmd {
 			break
 		}
 	}
-	name, storage := skill.Name, m.store
-	return m.perform("Imported "+name, func() error { return storage.ImportSkill(name, source.Path, true, boundary) })
+	name, storage, home, project := skill.Name, m.store, m.home, m.project
+	return m.perform("Imported "+name, func() error {
+		return storage.ImportSkillWithProvenance(name, source.Path, true, home, project, boundary)
+	})
 }
 
 func installationFor(skill *agents.Skill, agentID, scope string) *agents.Installation {

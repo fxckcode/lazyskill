@@ -138,7 +138,43 @@ func (s *Store) ImportSkill(name, sourcePath string, replaceWithSymlink bool, bo
 	})
 }
 
+// ImportSkillWithProvenance imports like ImportSkill and, when a skills CLI
+// lockfile tracks the folder from a Git source, records that source so the skill
+// can be updated. The lockfiles are only read.
+func (s *Store) ImportSkillWithProvenance(name, sourcePath string, replaceWithSymlink bool, home, project string, boundary ...string) error {
+	return s.lock(func() error {
+		// Looked up before the import may replace the source with a link.
+		source, found := lockedUpstream(home, project, sourcePath)
+		var prepare func(string) error
+		if found {
+			prepare = func(staged string) error { return recordSource(staged, source) }
+		}
+		return s.importPrepared(name, sourcePath, replaceWithSymlink, false, prepare, boundary...)
+	})
+}
+
+// recordSource adds the upstream of a staged skill that does not carry one.
+func recordSource(staged string, source Upstream) error {
+	if _, err := os.Lstat(filepath.Join(staged, sourceManifest)); !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if source.ComputedHash == "" {
+		hash, err := skillslock.ComputeSkillFolderHash(staged, "")
+		if err != nil {
+			return err
+		}
+		source.ComputedHash = hash
+	}
+	return writeSource(staged, source)
+}
+
 func (s *Store) importSkill(name, sourcePath string, replaceWithSymlink, overwrite bool, boundary ...string) error {
+	return s.importPrepared(name, sourcePath, replaceWithSymlink, overwrite, nil, boundary...)
+}
+
+// importPrepared imports a skill, letting prepare complete a staged folder
+// before it is committed.
+func (s *Store) importPrepared(name, sourcePath string, replaceWithSymlink, overwrite bool, prepare func(string) error, boundary ...string) error {
 	if err := validateName(name); err != nil {
 		return err
 	}
@@ -242,6 +278,9 @@ func (s *Store) importSkill(name, sourcePath string, replaceWithSymlink, overwri
 		if err == nil {
 			err = os.Chmod(staged, 0755)
 		}
+	}
+	if err == nil && prepare != nil && info.IsDir() {
+		err = prepare(staged)
 	}
 	if err != nil {
 		os.RemoveAll(tmp)

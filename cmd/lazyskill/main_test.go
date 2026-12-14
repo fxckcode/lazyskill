@@ -818,3 +818,117 @@ func TestListAndShowSurfaceVersionAndProvenance(t *testing.T) {
 		t.Fatalf("store created by read-only commands: %v", err)
 	}
 }
+
+func gitFixture(t *testing.T, files map[string]string) string {
+	t.Helper()
+	repo := filepath.Join(t.TempDir(), "mono")
+	for path, content := range files {
+		path = filepath.Join(repo, filepath.FromSlash(path))
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, args := range [][]string{{"init"}, {"config", "user.name", "test"}, {"config", "user.email", "test@local"}, {"add", "-A"}, {"commit", "-m", "base"}} {
+		if output, err := exec.Command("git", append([]string{"-C", repo}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("local git %v: %s: %v", args, output, err)
+		}
+	}
+	return repo
+}
+
+func TestInstallOneSkillOfARepository(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("HOME", root)
+	t.Setenv("USERPROFILE", root)
+	repo := gitFixture(t, map[string]string{
+		"skills/alpha/SKILL.md": "---\nname: alpha\n---\n",
+		"skills/beta/SKILL.md":  "---\nname: beta\n---\n",
+	})
+	storage := filepath.Join(root, "s")
+	cli := func(args ...string) (string, error) {
+		var out bytes.Buffer
+		err := run(append([]string{"--dir", root, "--store", storage}, args...), &out, io.Discard)
+		return out.String(), err
+	}
+	for _, args := range [][]string{{"list", "--skill", "alpha"}, {"version", "--skill", "alpha"}, {"update", "x", "--skill", "alpha"}, {"--skill", "alpha"}} {
+		var usage usageError
+		if _, err := cli(args...); !errors.As(err, &usage) || !strings.Contains(err.Error(), "--skill is only supported by install") {
+			t.Fatalf("%v: %v", args, err)
+		}
+	}
+	var usage usageError
+	if _, err := cli("install", repo); !errors.Is(err, store.ErrMultipleSkills) || errors.As(err, &usage) ||
+		!strings.Contains(err.Error(), "alpha") || !strings.Contains(err.Error(), "beta") || !strings.Contains(err.Error(), "--skill") {
+		t.Fatalf("ambiguous install: %v", err)
+	}
+	if out, err := cli("install", repo, "--skill", "alpha"); err != nil || out != "install alpha: ok\n" {
+		t.Fatalf("install: %q %v", out, err)
+	}
+	if out, err := cli("install", repo, "--skill=beta", "--name", "other", "--ref", "HEAD"); err != nil || out != "install other: ok\n" {
+		t.Fatalf("named install: %q %v", out, err)
+	}
+	for _, key := range []string{"alpha", "other"} {
+		if _, err := os.Stat(filepath.Join(storage, key, "SKILL.md")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := cli("install", ""); !errors.As(err, &usage) {
+		t.Fatalf("empty source: %v", err)
+	}
+	if _, err := cli("install", repo, "--skill", "alpha", "--name", ".git"); !errors.As(err, &usage) {
+		t.Fatalf("invalid name: %v", err)
+	}
+	if out, err := cli("install", "--help"); err != nil {
+		t.Fatalf("help: %q %v", out, err)
+	}
+	if !strings.Contains(commandUsage["install"], "--skill NAME") {
+		t.Fatalf("usage = %q", commandUsage["install"])
+	}
+}
+
+func TestInstallRootRepositoryKeepsItsName(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("HOME", root)
+	t.Setenv("USERPROFILE", root)
+	repo := gitFixture(t, map[string]string{"SKILL.md": "base\n"})
+	var out bytes.Buffer
+	args := []string{"--dir", root, "--store", filepath.Join(root, "s"), "--json", "install", repo}
+	if err := run(args, &out, io.Discard); err != nil || !strings.Contains(out.String(), `"install mono: ok"`) {
+		t.Fatalf("install: %q %v", out.String(), err)
+	}
+}
+
+func TestImportRecordsSkillsLockSource(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("HOME", root)
+	t.Setenv("USERPROFILE", root)
+	t.Setenv("XDG_STATE_HOME", "")
+	project := filepath.Join(root, "p")
+	source := filepath.Join(project, ".agents", "skills", "guide")
+	lock := `{"version":2,"skills":{"guide":{"source":"own/repo","sourceType":"github","skillPath":"skills/guide","computedHash":"x"}}}`
+	for path, content := range map[string]string{
+		filepath.Join(source, "SKILL.md"):          "---\nname: guide\n---\n",
+		filepath.Join(project, "skills-lock.json"): lock,
+	} {
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	storage := store.New(filepath.Join(root, "s"))
+	if err := run([]string{"--dir", project, "--store", storage.Path, "import", source, "--keep-copy"}, io.Discard, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	upstream, err := storage.Upstream("guide")
+	if err != nil || upstream.URL != "https://github.com/own/repo.git" || upstream.SkillPath != "skills/guide/SKILL.md" || upstream.Source != "own/repo" {
+		t.Fatalf("source = %+v, %v", upstream, err)
+	}
+	if data, err := os.ReadFile(filepath.Join(project, "skills-lock.json")); err != nil || string(data) != lock {
+		t.Fatalf("lockfile changed: %q %v", data, err)
+	}
+}

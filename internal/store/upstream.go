@@ -1,15 +1,22 @@
 package store
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net/url"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
+
+	"github.com/fxckcode/lazyskill/internal/skillslock"
 )
 
 const sourceManifest = ".lazyskill-source.json"
@@ -46,6 +53,29 @@ type Upstream struct {
 	Ref    string `json:"ref"`
 	Commit string `json:"commit"`
 	Pinned bool   `json:"pinned"`
+	// Source and SourceType name the repository as the skills CLI does.
+	Source     string `json:"source,omitempty"`
+	SourceType string `json:"source_type,omitempty"`
+	// SkillPath is the "/"-separated path of the skill's SKILL.md. When it is
+	// empty the whole repository is the skill.
+	SkillPath string `json:"skill_path,omitempty"`
+	SkillName string `json:"skill_name,omitempty"`
+	// FolderHash is the Git tree of the skill folder at Commit.
+	FolderHash string `json:"folder_hash,omitempty"`
+	// ComputedHash is the skills CLI content hash of the folder last taken from
+	// the source, without local edits.
+	ComputedHash string `json:"computed_hash,omitempty"`
+}
+
+// InstallOptions narrows InstallFromSource. Set fields win over what the source
+// string names.
+type InstallOptions struct {
+	Ref, Name, Skill, Subpath string
+}
+
+// InstalledSkillResult describes what InstallFromSource stored.
+type InstalledSkillResult struct {
+	Key, SkillName, Source, SkillPath, Commit string
 }
 
 func (s *Store) Upstream(name string) (Upstream, error) {
@@ -375,45 +405,148 @@ func gitRemote(raw string) (string, error) {
 	return "", errors.New("use a Git repository path, HTTPS URL without embedded credentials, or SSH URL")
 }
 
-func (s *Store) syncUpstream(name string, source Upstream) error {
-	remote, err := gitRemote(source.URL)
+// InstallFromSource installs one skill of any source ParseSource accepts. The
+// store is only written after the skill was found and staged.
+func (s *Store) InstallFromSource(rawSource string, opts InstallOptions) (InstalledSkillResult, error) {
+	var none InstalledSkillResult
+	parsed, err := ParseSource(rawSource)
 	if err != nil {
-		return err
+		return none, err
 	}
-	source.URL = remote
+	ref := cmp.Or(opts.Ref, parsed.Ref)
+	subpath := cmp.Or(opts.Subpath, parsed.Subpath)
+	filter := cmp.Or(opts.Skill, parsed.SkillFilter)
+	if opts.Name != "" {
+		if err := validateName(opts.Name); err != nil {
+			return none, err
+		}
+	}
+	remote, err := gitRemote(parsed.URL)
+	if err != nil {
+		return none, err
+	}
 	tmp, err := os.MkdirTemp("", "lazyskill-git-")
 	if err != nil {
-		return err
+		return none, err
 	}
 	defer os.RemoveAll(tmp)
-	work := filepath.Join(tmp, "checkout")
-	args := []string{"-c", "protocol.ext.allow=never", "clone", "--no-checkout", "-c", "core.autocrlf=false", "--", remote, work}
-	cmd := exec.Command("git", args...)
+	work := checkoutDir(tmp, remote)
+	repo, err := cloneUpstream(remote, work)
+	if err != nil {
+		return none, err
+	}
+	revision, err := repo.resolveRef(ref)
+	if err != nil {
+		return none, err
+	}
+	if err := repo.checkoutRevision(revision); err != nil {
+		return none, err
+	}
+	skills, err := DiscoverRepoSkills(work, subpath)
+	if err != nil {
+		return none, err
+	}
+	selected, err := selectSkill(skills, filter)
+	if err != nil {
+		return none, err
+	}
+	key := opts.Name
+	if key == "" {
+		if selected.FolderPath == "" && filter == "" && subpath == "" {
+			// A root skill keeps the repository name, as InstallFromGit users do.
+			key = repositoryName(parsed.URL)
+		} else {
+			key = skillslock.SanitizeName(selected.Name)
+		}
+	}
+	if err := validateName(key); err != nil {
+		return none, err
+	}
+
+	source := Upstream{
+		URL: remote, Ref: ref, Commit: revision, Pinned: repo.pinned(ref, revision),
+		Source: parsed.Source, SourceType: parsed.Type, SkillPath: selected.SkillPath, SkillName: selected.Name,
+	}
+	if source.FolderHash, err = repo.treeHash(revision, selected.FolderPath); err != nil {
+		return none, err
+	}
+	staged := filepath.Join(tmp, "skill")
+	if err := exportSkillFolder(work, selected.FolderPath, staged); err != nil {
+		return none, err
+	}
+	if source.ComputedHash, err = skillslock.ComputeSkillFolderHash(staged, ""); err != nil {
+		return none, err
+	}
+	if err := writeSource(staged, source); err != nil {
+		return none, err
+	}
+	err = s.lock(func() error {
+		if _, err := os.Lstat(filepath.Join(s.Path, key)); err == nil {
+			return fmt.Errorf("store path for %s already exists", key)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		return s.importSkill(key, staged, false, false)
+	})
+	if err != nil {
+		return none, err
+	}
+	return InstalledSkillResult{Key: key, SkillName: selected.Name, Source: parsed.Source, SkillPath: selected.SkillPath, Commit: revision}, nil
+}
+
+func repositoryName(remote string) string {
+	if strings.HasPrefix(remote, "git@") {
+		remote = remote[strings.LastIndex(remote, ":")+1:]
+	}
+	return strings.TrimSuffix(filepath.Base(strings.TrimSuffix(remote, "/")), ".git")
+}
+
+// checkoutDir names the clone after the repository, so a root skill without a
+// name is discovered under that name.
+func checkoutDir(tmp, remote string) string {
+	name := skillslock.SanitizeName(repositoryName(remote))
+	return filepath.Join(tmp, "c", name[:min(len(name), 64)])
+}
+
+func cloneUpstream(remote, work string) (*Store, error) {
+	cmd := exec.Command("git", "-c", "protocol.ext.allow=never", "clone", "--no-checkout", "-c", "core.autocrlf=false", "--", remote, work)
 	isolateGit(cmd)
 	output, err := cmd.CombinedOutput()
 	if err != nil {
-		return fmt.Errorf("clone upstream: %w: %s", err, strings.TrimSpace(string(output)))
+		return nil, fmt.Errorf("clone upstream: %w: %s", err, strings.TrimSpace(string(output)))
 	}
 	repo := New(work)
 	repo.isolated = true
-	ref := source.Ref
-	if ref == "" {
-		ref = "HEAD"
-	}
+	return repo, nil
+}
+
+// resolveRef returns the commit of a branch, tag, or commit of a fresh clone.
+// An empty ref is the default branch.
+func (repo *Store) resolveRef(requested string) (string, error) {
+	ref := cmp.Or(requested, "HEAD")
 	lookup := ref
 	if strings.HasPrefix(ref, "refs/heads/") {
 		lookup = "refs/remotes/origin/" + strings.TrimPrefix(ref, "refs/heads/")
 	}
 	revision, err := repo.revision(lookup)
-	if err != nil && source.Ref != "" && !strings.HasPrefix(ref, "refs/") {
+	if err != nil && requested != "" && !strings.HasPrefix(ref, "refs/") {
 		revision, err = repo.revision("refs/remotes/origin/" + ref)
 	}
-	if err != nil {
-		return err
+	return revision, err
+}
+
+// pinned reports whether ref names a tag or a commit rather than a branch.
+func (repo *Store) pinned(ref, revision string) bool {
+	if ref == "" {
+		return false
 	}
-	if revision == source.Commit {
-		return nil
-	}
+	tag, err := repo.revision("refs/tags/" + strings.TrimPrefix(ref, "refs/tags/"))
+	return (err == nil && tag == revision) || (len(ref) >= 7 && strings.HasPrefix(revision, ref))
+}
+
+// prepareClone rejects unsupported content of revision and configures a clone
+// so that checkouts and commits preserve its bytes.
+func (repo *Store) prepareClone(revision string) error {
 	if err := repo.rejectSubmodules(revision); err != nil {
 		return err
 	}
@@ -425,14 +558,124 @@ func (s *Store) syncUpstream(name string, source Upstream) error {
 			return err
 		}
 	}
-	if source.Commit == "" {
-		if source.Ref != "" {
-			tag, tagErr := repo.revision("refs/tags/" + strings.TrimPrefix(ref, "refs/tags/"))
-			source.Pinned = (tagErr == nil && tag == revision) || (len(ref) >= 7 && strings.HasPrefix(revision, ref))
+	return nil
+}
+
+func (repo *Store) checkoutRevision(revision string) error {
+	if err := repo.prepareClone(revision); err != nil {
+		return err
+	}
+	_, err := repo.git("checkout", "--detach", revision)
+	return err
+}
+
+// treeHash returns the Git tree of a folder of revision, "" being the root.
+func (repo *Store) treeHash(revision, folder string) (string, error) {
+	object := revision + "^{tree}"
+	if folder != "" {
+		object = revision + ":" + folder
+	}
+	hash, err := repo.git("rev-parse", "--verify", "--end-of-options", object)
+	return strings.TrimSpace(hash), err
+}
+
+func skillFolder(skillPath string) string {
+	if folder := path.Dir(skillPath); folder != "." {
+		return folder
+	}
+	return ""
+}
+
+func writeSource(dir string, source Upstream) error {
+	data, err := json.MarshalIndent(source, "", "  ")
+	if err != nil {
+		return err
+	}
+	file, err := os.OpenFile(filepath.Join(dir, sourceManifest), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return fmt.Errorf("write reserved upstream metadata: %w", err)
+	}
+	_, err = file.Write(data)
+	return errors.Join(err, file.Close())
+}
+
+// replaceWorktree makes the files of a clone those of from.
+func replaceWorktree(work, from string) error {
+	entries, err := os.ReadDir(work)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if entry.Name() != ".git" {
+			if err := os.RemoveAll(filepath.Join(work, entry.Name())); err != nil {
+				return err
+			}
 		}
-		if _, err := repo.git("checkout", "--detach", revision); err != nil {
+	}
+	if from == "" {
+		return nil
+	}
+	return copyTree(from, work)
+}
+
+// installMerged stores the merged worktree with its new source.
+func (s *Store) installMerged(tmp, work, name string, source Upstream) error {
+	if err := os.Rename(filepath.Join(work, ".git"), filepath.Join(tmp, "upstream.git")); err != nil {
+		return err
+	}
+	if err := writeSource(work, source); err != nil {
+		return err
+	}
+	_, err := os.Lstat(filepath.Join(s.Path, name))
+	return s.importSkill(name, work, false, err == nil)
+}
+
+func (s *Store) syncUpstream(name string, source Upstream) error {
+	remote, err := gitRemote(source.URL)
+	if err != nil {
+		return err
+	}
+	source.URL = remote
+	tmp, err := os.MkdirTemp("", "lazyskill-git-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(tmp)
+	if source.SkillPath != "" {
+		return s.syncSkillFolder(tmp, name, source)
+	}
+	work := filepath.Join(tmp, "checkout")
+	repo, err := cloneUpstream(remote, work)
+	if err != nil {
+		return err
+	}
+	revision, err := repo.resolveRef(source.Ref)
+	if err != nil {
+		return err
+	}
+	if revision == source.Commit {
+		return nil
+	}
+	// Without a base version there is nothing to merge: only a new install may
+	// copy the source as it is.
+	if source.Commit == "" {
+		if _, err := os.Lstat(filepath.Join(s.Path, name)); err == nil {
+			return fmt.Errorf("%w: the installed upstream version is unknown; stored skill was not changed", ErrUpstreamConflict)
+		} else if !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
+	}
+	if err := repo.checkoutRevision(revision); err != nil {
+		return err
+	}
+	if source.FolderHash, err = repo.treeHash(revision, ""); err != nil {
+		return err
+	}
+	if source.ComputedHash, err = skillslock.ComputeSkillFolderHash(work, ""); err != nil {
+		return err
+	}
+	if source.Commit == "" {
+		source.Pinned = repo.pinned(source.Ref, revision)
 	} else {
 		base, err := repo.revision(source.Commit)
 		if err != nil {
@@ -444,19 +687,7 @@ func (s *Store) syncUpstream(name string, source Upstream) error {
 		if _, err := repo.git("checkout", "--detach", base); err != nil {
 			return err
 		}
-		entries, err := os.ReadDir(work)
-		if err != nil {
-			return err
-		}
-		for _, entry := range entries {
-			if entry.Name() != ".git" {
-				if err := os.RemoveAll(filepath.Join(work, entry.Name())); err != nil {
-					return err
-				}
-			}
-		}
-		local := filepath.Join(s.Path, name)
-		if err := copyTree(local, work); err != nil {
+		if err := replaceWorktree(work, filepath.Join(s.Path, name)); err != nil {
 			return err
 		}
 		if err := os.Remove(filepath.Join(work, sourceManifest)); err != nil {
@@ -472,23 +703,190 @@ func (s *Store) syncUpstream(name string, source Upstream) error {
 			return fmt.Errorf("%w; stored skill was not changed: %w", ErrUpstreamConflict, err)
 		}
 	}
-	if err := os.Rename(filepath.Join(work, ".git"), filepath.Join(tmp, "upstream.git")); err != nil {
-		return err
-	}
 	source.Commit = revision
-	data, err := json.MarshalIndent(source, "", "  ")
+	return s.installMerged(tmp, work, name, source)
+}
+
+// syncSkillFolder merges the changes of one skill folder into the stored skill,
+// ignoring the rest of the repository.
+func (s *Store) syncSkillFolder(tmp, name string, source Upstream) error {
+	work := checkoutDir(tmp, source.URL)
+	repo, err := cloneUpstream(source.URL, work)
 	if err != nil {
 		return err
 	}
-	file, err := os.OpenFile(filepath.Join(work, sourceManifest), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	revision, err := repo.resolveRef(source.Ref)
 	if err != nil {
-		return fmt.Errorf("write reserved upstream metadata: %w", err)
-	}
-	_, err = file.Write(data)
-	if err := errors.Join(err, file.Close()); err != nil {
 		return err
 	}
-	destination := filepath.Join(s.Path, name)
-	_, err = os.Lstat(destination)
-	return s.importSkill(name, work, false, err == nil)
+	if revision == source.Commit {
+		return nil
+	}
+	if err := repo.checkoutRevision(revision); err != nil {
+		return err
+	}
+	skill, err := ResolveRelocatedSkill(work, source.SkillPath, cmp.Or(source.SkillName, name))
+	if err != nil {
+		return err
+	}
+	folderHash, err := repo.treeHash(revision, skill.FolderPath)
+	if err != nil {
+		return err
+	}
+	incoming := filepath.Join(tmp, "incoming")
+	if err := exportSkillFolder(work, skill.FolderPath, incoming); err != nil {
+		return err
+	}
+	computed, err := skillslock.ComputeSkillFolderHash(incoming, "")
+	if err != nil {
+		return err
+	}
+	// The content hash also covers linked files outside the folder. It only
+	// describes the source once a commit was merged.
+	if source.FolderHash == folderHash && skill.SkillPath == source.SkillPath &&
+		(source.Commit == "" || source.ComputedHash == "" || source.ComputedHash == computed) {
+		return nil
+	}
+
+	folder := skillFolder(source.SkillPath)
+	var base string
+	if source.Commit != "" {
+		if base, err = repo.revision(source.Commit); err != nil {
+			return fmt.Errorf("previous upstream version is no longer available: %w", err)
+		}
+	} else if base, folder, err = repo.installedRevision(tmp, revision, source, []string{folder, skill.FolderPath}); err != nil {
+		return err
+	}
+	if err := repo.rejectSubmodules(base); err != nil {
+		return err
+	}
+	if _, err := repo.git("checkout", "--detach", base); err != nil {
+		return err
+	}
+	previous := filepath.Join(tmp, "previous")
+	if err := exportSkillFolder(work, folder, previous); err != nil {
+		return fmt.Errorf("previous upstream version is no longer available: %w", err)
+	}
+	if _, err := os.Lstat(filepath.Join(incoming, sourceManifest)); !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("upstream skill contains the reserved file %s", sourceManifest)
+	}
+	local := filepath.Join(s.Path, name)
+	if err := dropUninstalledFiles(local, previous, incoming); err != nil {
+		return err
+	}
+
+	commit := func(from, message string) (string, error) {
+		if err := replaceWorktree(work, from); err != nil {
+			return "", err
+		}
+		if err := os.Remove(filepath.Join(work, sourceManifest)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+		if _, err := repo.git("add", "-f", "-A"); err != nil {
+			return "", err
+		}
+		if _, err := repo.git("commit", "--allow-empty", "-m", message); err != nil {
+			return "", err
+		}
+		return repo.revision("HEAD")
+	}
+	ancestor, err := commit(previous, "Upstream base")
+	if err != nil {
+		return err
+	}
+	ours, err := commit(local, "Local skill snapshot")
+	if err != nil {
+		return err
+	}
+	if _, err := repo.git("checkout", "--detach", ancestor); err != nil {
+		return err
+	}
+	theirs, err := commit(incoming, "Upstream skill")
+	if err != nil {
+		return err
+	}
+	if _, err := repo.git("checkout", "--detach", ours); err != nil {
+		return err
+	}
+	if _, err := repo.git("merge", "--no-ff", "--no-edit", theirs); err != nil {
+		return fmt.Errorf("%w; stored skill was not changed: %w", ErrUpstreamConflict, err)
+	}
+	source.Commit, source.SkillPath, source.FolderHash, source.ComputedHash = revision, skill.SkillPath, folderHash, computed
+	return s.installMerged(tmp, work, name, source)
+}
+
+// installedRevision finds the commit a skill without a recorded one was
+// installed from, by the hashes its lockfile and import recorded.
+func (repo *Store) installedRevision(tmp, revision string, source Upstream, folders []string) (string, string, error) {
+	const treeHistory, contentHistory = 200, 50
+	for _, folder := range slices.Compact(folders) {
+		args := []string{"log", "--format=%H", "-n", strconv.Itoa(treeHistory), revision, "--"}
+		if folder != "" {
+			args = append(args, folder)
+		}
+		log, err := repo.git(args...)
+		if err != nil {
+			return "", "", err
+		}
+		commits := strings.Fields(log)
+		if source.FolderHash != "" {
+			for _, commit := range commits {
+				if tree, err := repo.treeHash(commit, folder); err == nil && tree == source.FolderHash {
+					return commit, folder, nil
+				}
+			}
+		}
+		if source.ComputedHash == "" {
+			continue
+		}
+		for _, commit := range commits[:min(len(commits), contentHistory)] {
+			if _, err := repo.git("checkout", "--detach", commit); err != nil {
+				return "", "", err
+			}
+			candidate := filepath.Join(tmp, "history")
+			// A commit without the folder is not the installed version.
+			if exportSkillFolder(repo.Path, folder, candidate) == nil {
+				hash, err := skillslock.ComputeSkillFolderHash(candidate, "")
+				if err == nil && hash == source.ComputedHash {
+					return commit, folder, os.RemoveAll(candidate)
+				}
+			}
+			if err := os.RemoveAll(candidate); err != nil {
+				return "", "", err
+			}
+		}
+	}
+	return "", "", fmt.Errorf("%w: the upstream version this skill was installed from cannot be identified; stored skill was not changed", ErrUpstreamConflict)
+}
+
+// dropUninstalledFiles removes from both upstream versions the files the skills
+// CLI never installs and local lacks, so their absence is not a local deletion.
+func dropUninstalledFiles(local, previous, incoming string) error {
+	var absent []string
+	err := filepath.WalkDir(previous, func(file string, entry fs.DirEntry, err error) error {
+		if err != nil || entry.IsDir() {
+			return err
+		}
+		rel, err := filepath.Rel(previous, file)
+		if err != nil || !skillslock.IsExcludedPath(rel) {
+			return err
+		}
+		if _, err := os.Lstat(filepath.Join(local, rel)); errors.Is(err, os.ErrNotExist) {
+			absent = append(absent, rel)
+		} else if err != nil {
+			return err
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	for _, rel := range absent {
+		for _, dir := range []string{previous, incoming} {
+			if err := os.Remove(filepath.Join(dir, rel)); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+		}
+	}
+	return nil
 }

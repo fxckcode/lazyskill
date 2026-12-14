@@ -45,6 +45,7 @@ func run(args []string, stdout, stderr io.Writer) error {
 	flags.BoolVar(&opts.json, "json", false, "emit structured JSON")
 	flags.StringVar(&opts.name, "name", "", "store key for import/install")
 	flags.StringVar(&opts.ref, "ref", "", "Git branch, tag or commit to install")
+	flags.StringVar(&opts.skill, "skill", "", "skill to install from a source with several skills")
 	flags.StringVar(&opts.description, "description", "", "description for create")
 	flags.StringVar(&opts.message, "message", "", "commit message when saving a local version")
 	flags.StringVar(&opts.agent, "agent", "", "target agent ID or all")
@@ -88,6 +89,9 @@ func run(args []string, stdout, stderr io.Writer) error {
 	}
 	if opts.includeUndetected && command != "share" && command != "unshare" {
 		return usageError{errors.New("--include-undetected is only supported by share and unshare")}
+	}
+	if opts.skill != "" && command != "install" {
+		return usageError{errors.New("--skill is only supported by install")}
 	}
 	if (opts.check || opts.all) && command != "update" {
 		return usageError{errors.New("--check and --all are only supported by update")}

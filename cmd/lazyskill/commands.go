@@ -17,12 +17,12 @@ import (
 
 type commandOptions struct {
 	json, keepCopy, fix, upstream, force, includeUndetected, check, all, messageSet bool
-	name, ref, description, message, agent, scope                                   string
+	name, ref, skill, description, message, agent, scope                            string
 }
 
 var commandUsage = map[string]string{
 	"agents": "", "list": "", "show": "<key|path>", "edit": "<key|path>", "version": "",
-	"import": "<path> [--name KEY] [--keep-copy]", "install": "<url> [--name KEY] [--ref REF]",
+	"import": "<path> [--name KEY] [--keep-copy]", "install": "<url|owner/repo[@skill]|path> [--skill NAME] [--name KEY] [--ref REF]",
 	"create": "<key> [--description TEXT]", "rename": "<old-key> <new-key> [--force]", "delete": "<key> [--force]", "duplicate": "<key> <new-key>",
 	"share": "<key> --agent ID|all [--scope global|project] [--include-undetected]", "unshare": "<key> --agent ID|all [--scope global|project] [--include-undetected]",
 	"update": "[<key> | --all] [--message TEXT | --upstream | --check]", "history": "<key>", "diff": "<key> [<from> [<to>]]",
@@ -47,6 +47,9 @@ func (o commandOptions) run(command string, args []string, home, project string,
 	}
 	if o.includeUndetected && command != "share" && command != "unshare" {
 		return usageError{errors.New("--include-undetected is only supported by share and unshare")}
+	}
+	if o.skill != "" && command != "install" {
+		return usageError{errors.New("--skill is only supported by install")}
 	}
 	if (o.check || o.all) && command != "update" {
 		return usageError{errors.New("--check and --all are only supported by update")}
@@ -173,13 +176,14 @@ func (o commandOptions) run(command string, args []string, home, project string,
 				return errors.New("source is outside the project and home; use --keep-copy to import without changing it")
 			}
 		}
-		err = storage.ImportSkill(name, args[0], !o.keepCopy, boundary...)
+		err = storage.ImportSkillWithProvenance(name, args[0], !o.keepCopy, home, project, boundary...)
 	case "install":
-		name = o.name
-		if name == "" {
-			name = strings.TrimSuffix(filepath.Base(strings.TrimSuffix(args[0], "/")), ".git")
+		if strings.TrimSpace(args[0]) == "" {
+			return usageError{errors.New("missing skill source")}
 		}
-		err = storage.InstallFromGit(args[0], o.ref, name)
+		var installed store.InstalledSkillResult
+		installed, err = storage.InstallFromSource(args[0], store.InstallOptions{Ref: o.ref, Name: o.name, Skill: o.skill})
+		name = installed.Key
 	case "create":
 		path, err := storage.CreateSkill(name, o.description)
 		if err != nil {
