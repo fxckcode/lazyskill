@@ -66,7 +66,7 @@ func (s *Store) InspectRegistry() (RegistryReport, error) {
 		case err != nil:
 			entry.Status, entry.Detail = "unreadable", err.Error()
 		default:
-			target, err := filepath.EvalSymlinks(path)
+			target, err := resolvedAbs(path)
 			if err != nil {
 				entry.Status, entry.Detail = "unreadable", err.Error()
 			} else if agents.StoreKeyForTarget(root, target) == entry.Key {
@@ -219,7 +219,7 @@ func (s *Store) Repair(home, project string) (fixed []DoctorIssue, err error) {
 			}
 			_, stateErr := os.Stat(filepath.Join(root.Name(), path))
 			if actualKey == key && errors.Is(stateErr, os.ErrNotExist) {
-				if err = scopedRemoveLink(root, path); err != nil {
+				if err = removeLink(root, path); err != nil {
 					root.Close()
 					return err
 				}

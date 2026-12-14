@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/fxckcode/lazyskill/internal/skillslock"
 )
 
 type Store struct {
@@ -153,7 +155,11 @@ func (s *Store) importSkill(name, sourcePath string, replaceWithSymlink, overwri
 		if err != nil {
 			return err
 		}
-		if entry.Mode()&os.ModeSymlink != 0 {
+		_, isLink, err := skillslock.ReadLinkIfLink(entry, filepath.Join(scope.Name(), sourceRel))
+		if err != nil {
+			return err
+		}
+		if isLink {
 			return fmt.Errorf("cannot adopt a symlink: %s", sourcePath)
 		}
 		sourcePath = filepath.Join(scope.Name(), sourceRel)
@@ -294,12 +300,26 @@ func containsPath(parent, child string) bool {
 	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
+// resolvedAbs resolves symlinks and Windows junctions of an existing path.
 func resolvedAbs(path string) (string, error) {
-	path, err := filepath.Abs(path)
+	return skillslock.ResolveReal(path)
+}
+
+// removeLink deletes a symlink or Windows junction, never what it points to.
+func removeLink(root *os.Root, path string) error {
+	info, err := root.Lstat(path)
 	if err != nil {
-		return "", err
+		return err
 	}
-	return filepath.EvalSymlinks(path)
+	_, isLink, err := skillslock.ReadLinkIfLink(info, filepath.Join(root.Name(), path))
+	if err != nil {
+		return err
+	}
+	if isLink && info.Mode()&os.ModeSymlink == 0 {
+		// Root.Remove deletes the junction itself and cannot leave the root.
+		return root.Remove(path)
+	}
+	return scopedRemoveLink(root, path)
 }
 
 func copyTree(source, target string) error {
@@ -339,11 +359,11 @@ func copyTreeFromRoot(root *os.Root, source, target string) error {
 			dirs = append(dirs, directory{dest, info.Mode().Perm() | 0700})
 			return nil
 		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			link, err := root.Readlink(filepath.FromSlash(rel))
-			if err != nil {
-				return err
-			}
+		link, isLink, err := skillslock.ReadLinkIfLink(info, path)
+		if err != nil {
+			return err
+		}
+		if isLink {
 			if !filepath.IsAbs(link) {
 				resolved, err := filepath.EvalSymlinks(filepath.Dir(path) + string(filepath.Separator) + link)
 				if err == nil && !containsPath(source, resolved) {
@@ -429,11 +449,14 @@ func (s *Store) share(skillName, targetDir string, boundary ...string) error {
 		if !errors.Is(err, os.ErrExist) {
 			return err
 		}
-		if info, err := root.Lstat(target); err == nil && info.Mode()&os.ModeSymlink != 0 {
-			resolvedTarget, targetErr := resolvedAbs(filepath.Join(root.Name(), target))
-			resolvedSource, sourceErr := resolvedAbs(source)
-			if targetErr == nil && sourceErr == nil && resolvedTarget == resolvedSource {
-				return nil
+		full := filepath.Join(root.Name(), target)
+		if info, err := root.Lstat(target); err == nil {
+			if _, isLink, err := skillslock.ReadLinkIfLink(info, full); err == nil && isLink {
+				resolvedTarget, targetErr := resolvedAbs(full)
+				resolvedSource, sourceErr := resolvedAbs(source)
+				if targetErr == nil && sourceErr == nil && resolvedTarget == resolvedSource {
+					return nil
+				}
 			}
 		}
 		return fmt.Errorf("cannot share skill: %s already exists and is not linked to %s", filepath.Join(targetDir, skillName), source)
@@ -478,7 +501,11 @@ func (s *Store) unshareLink(skillName, leaf, targetDir string, boundary ...strin
 	if err != nil {
 		return err
 	}
-	if info.Mode()&os.ModeSymlink == 0 {
+	_, isLink, err := skillslock.ReadLinkIfLink(info, filepath.Join(root.Name(), target))
+	if err != nil {
+		return err
+	}
+	if !isLink {
 		return fmt.Errorf("cannot unshare skill: %s is not a symlink", target)
 	}
 	key, raw, err := s.linkKey(root, target)
@@ -488,7 +515,7 @@ func (s *Store) unshareLink(skillName, leaf, targetDir string, boundary ...strin
 	if key != skillName {
 		return fmt.Errorf("cannot unshare %s: link does not point to the managed skill %s", target, skillName)
 	}
-	if err := scopedRemoveLink(root, target); err != nil {
+	if err := removeLink(root, target); err != nil {
 		return err
 	}
 	if err := s.setLink(filepath.Join(root.Name(), target), ""); err != nil {

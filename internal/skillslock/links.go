@@ -10,9 +10,36 @@ import (
 const maxLinkHops = 255
 
 // ResolveReal returns the absolute path of an existing file with every symlink
-// and Windows junction resolved.
+// and Windows junction resolved, spelled as filepath.EvalSymlinks would.
 func ResolveReal(path string) (string, error) {
-	return resolveReal(path)
+	resolved, err := resolveReal(path)
+	if err != nil {
+		return "", err
+	}
+	// The path has no links left, so this only normalizes letter case and short
+	// names, which callers compare as strings.
+	if spelled, err := filepath.EvalSymlinks(resolved); err == nil {
+		return spelled, nil
+	}
+	return resolved, nil
+}
+
+// ReadLinkIfLink reports whether path, described by its os.Lstat result, is a
+// symlink or a Windows junction, and returns the link target. Go reports
+// junctions as irregular files rather than symlinks. The target may be missing.
+func ReadLinkIfLink(info os.FileInfo, path string) (target string, isLink bool, err error) {
+	if info.Mode()&(os.ModeSymlink|os.ModeIrregular) == 0 {
+		return "", false, nil
+	}
+	target, err = os.Readlink(path)
+	if err != nil {
+		// Irregular entries that are not links, such as cloud placeholders.
+		if info.Mode()&os.ModeSymlink == 0 {
+			return "", false, nil
+		}
+		return "", true, err
+	}
+	return target, true, nil
 }
 
 // resolveReal returns the absolute path of an existing file with every symlink
@@ -44,18 +71,13 @@ func resolveReal(path string) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		if info.Mode()&(os.ModeSymlink|os.ModeIrregular) == 0 {
+		target, isLink, err := ReadLinkIfLink(info, next)
+		if err != nil {
+			return "", err
+		}
+		if !isLink {
 			current = next
 			continue
-		}
-		target, err := os.Readlink(next)
-		if err != nil {
-			// Irregular entries that are not links, such as cloud placeholders.
-			if info.Mode()&os.ModeSymlink == 0 {
-				current = next
-				continue
-			}
-			return "", err
 		}
 		if hops++; hops > maxLinkHops {
 			return "", fmt.Errorf("resolve %s: too many levels of symbolic links", path)

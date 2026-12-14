@@ -873,8 +873,283 @@ func TestDoctorFollowsJunctionsToCanonicalSkills(t *testing.T) {
 	}
 	link := filepath.Join(project, ".claude", "skills", "away")
 	symlinkOrSkip(t, junction, link)
+	// Both the canonical junction and the link through it leave the canonical directory.
+	want := map[string]string{junction: "unmanaged", link: "unmanaged"}
+	if got := doctorKinds(t, s, home, project); !reflect.DeepEqual(got, want) {
+		t.Fatalf("doctor = %v, want %v", got, want)
+	}
+}
+
+func junctionOrSkip(t *testing.T, target, link string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(link), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("cmd", "/c", "mklink", "/J", link, target).CombinedOutput(); err != nil {
+		t.Skipf("junctions unavailable: %v: %s", err, out)
+	}
+}
+
+func assertJunction(t *testing.T, link, target string) {
+	t.Helper()
+	info, err := os.Lstat(link)
+	if err != nil {
+		t.Fatalf("lstat %s: %v", link, err)
+	}
+	got, isLink, err := skillslock.ReadLinkIfLink(info, link)
+	if err != nil || !isLink || got != target || info.Mode()&os.ModeSymlink != 0 {
+		t.Fatalf("%s is no longer a junction to %s: %q, %v, %v", link, target, got, isLink, err)
+	}
+}
+
+func doctorKinds(t *testing.T, s *Store, home, project string) map[string]string {
+	t.Helper()
 	issues, err := s.Doctor(home, project)
-	if err != nil || len(issues) != 1 || issues[0].Path != link || issues[0].Kind != "unmanaged" {
-		t.Fatalf("doctor = %+v, %v", issues, err)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]string{}
+	for _, issue := range issues {
+		got[issue.Path] = issue.Kind
+	}
+	return got
+}
+
+// windowsStore returns an initialized store whose Doctor reports only links.
+func windowsStore(t *testing.T) (s *Store, home, project string) {
+	t.Helper()
+	if runtime.GOOS != "windows" {
+		t.Skip("junctions are Windows only")
+	}
+	home, project = isolatedRoots(t)
+	t.Cleanup(SetSymlinkProbe(func() error { return nil }))
+	s = New(filepath.Join(t.TempDir(), "store"))
+	if err := s.EnsureInit(); err != nil {
+		t.Fatal(err)
+	}
+	return s, home, project
+}
+
+func TestCanonicalJunctionIsManagedBySkills(t *testing.T) {
+	s, home, project := windowsStore(t)
+	canonical := filepath.Join(project, ".agents", "skills", "guide")
+	writeFile(t, filepath.Join(canonical, "SKILL.md"), "---\nname: guide\n---\n")
+	agentDir := filepath.Join(project, ".claude", "skills")
+	link := filepath.Join(agentDir, "guide")
+	junctionOrSkip(t, canonical, link)
+	if err := skillslock.WriteLocalLock(skillslock.LocalLockPath(project), skillslock.LocalLockFile{
+		Skills: map[string]skillslock.LocalLockEntry{
+			"guide": {Source: "acme/skills", SourceType: "github", ComputedHash: folderHash(t, canonical)},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := doctorKinds(t, s, home, project); len(got) != 0 {
+		t.Fatalf("doctor = %v", got)
+	}
+	got := onlyProvenance(t, s, home, project, "guide")
+	if got.ManagedBy != ManagedBySkillsProject || got.Source != "acme/skills" || got.LockState != skillslock.StateTracked {
+		t.Fatalf("provenance = %+v", got)
+	}
+	skill, err := agents.ReadSkillPath(link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := LoadLockSnapshot(home, project).ProvenanceFor(home, project, skill); got.ManagedBy != ManagedBySkillsProject {
+		t.Fatalf("explicit junction path: %+v", got)
+	}
+
+	if err := s.ImportSkill("guide", link, true, project); err == nil || err.Error() != "cannot adopt a symlink: "+link {
+		t.Fatalf("import = %v", err)
+	}
+	assertJunction(t, link, canonical)
+
+	writeFile(t, filepath.Join(s.Path, "guide", "SKILL.md"), "---\nname: guide\n---\nstored\n")
+	for _, boundary := range [][]string{nil, {project}} {
+		if err := s.ShareToAgent("guide", agentDir, boundary...); err == nil || !strings.Contains(err.Error(), "already exists and is not linked to") {
+			t.Fatalf("share = %v", err)
+		}
+		if err := s.UnshareFromAgent("guide", agentDir, boundary...); err == nil || !strings.Contains(err.Error(), "link does not point to the managed skill guide") {
+			t.Fatalf("unshare = %v", err)
+		}
+		assertJunction(t, link, canonical)
+	}
+	if fixed, err := s.Repair(home, project); err != nil || len(fixed) != 0 {
+		t.Fatalf("repair = %v, %v", fixed, err)
+	}
+	assertJunction(t, link, canonical)
+}
+
+func TestShareAndUnshareJunctionToStoredSkill(t *testing.T) {
+	s, _, project := windowsStore(t)
+	writeFile(t, filepath.Join(s.Path, "guide", "SKILL.md"), "---\nname: guide\n---\n")
+	stored, err := resolvedAbs(filepath.Join(s.Path, "guide"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	agentDir := filepath.Join(project, ".claude", "skills")
+	link := filepath.Join(agentDir, "guide")
+	junctionOrSkip(t, stored, link)
+	for _, boundary := range [][]string{nil, {project}} {
+		if err := s.ShareToAgent("guide", agentDir, boundary...); err != nil {
+			t.Fatalf("share = %v", err)
+		}
+		assertJunction(t, link, stored)
+	}
+	if err := s.UnshareFromAgent("guide", agentDir, project); err != nil {
+		t.Fatalf("unshare = %v", err)
+	}
+	if _, err := os.Lstat(link); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("junction remains: %v", err)
+	}
+	assertContent(t, filepath.Join(stored, "SKILL.md"), "---\nname: guide\n---\n")
+}
+
+func TestDoctorReportsBrokenAndExternalJunctions(t *testing.T) {
+	s, home, project := windowsStore(t)
+	outside := t.TempDir()
+	agentDir := filepath.Join(project, ".claude", "skills")
+	writeFile(t, filepath.Join(outside, "away", "SKILL.md"), "---\nname: away\n---\n")
+	external := filepath.Join(agentDir, "away")
+	junctionOrSkip(t, filepath.Join(outside, "away"), external)
+	target := filepath.Join(project, ".agents", "skills", "gone")
+	if err := os.MkdirAll(target, 0755); err != nil {
+		t.Fatal(err)
+	}
+	broken := filepath.Join(agentDir, "gone")
+	junctionOrSkip(t, target, broken)
+	if err := os.Remove(target); err != nil {
+		t.Fatal(err)
+	}
+
+	want := map[string]string{external: "unmanaged", broken: "broken"}
+	if got := doctorKinds(t, s, home, project); !reflect.DeepEqual(got, want) {
+		t.Fatalf("doctor = %v, want %v", got, want)
+	}
+	if fixed, err := s.Repair(home, project); err != nil || len(fixed) != 0 {
+		t.Fatalf("repair = %v, %v", fixed, err)
+	}
+	assertJunction(t, external, filepath.Join(outside, "away"))
+	assertJunction(t, broken, target)
+	if err := s.UnshareFromAgent("gone", agentDir, project); err == nil {
+		t.Fatal("unshare removed a junction outside the store")
+	}
+	assertJunction(t, broken, target)
+}
+
+// A registered link replaced by a junction to the same stored skill is still
+// managed: the registry reports it valid and Repair removes it once broken.
+func TestRegisteredJunction(t *testing.T) {
+	s, home, project := windowsStore(t)
+	writeFile(t, filepath.Join(s.Path, "guide", "SKILL.md"), "---\nname: guide\n---\n")
+	stored, err := resolvedAbs(filepath.Join(s.Path, "guide"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	agentDir, err := resolvedAbs(project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	agentDir = filepath.Join(agentDir, ".claude", "skills")
+	link := filepath.Join(agentDir, "guide")
+	junctionOrSkip(t, stored, link)
+	if err := s.setLink(link, "guide"); err != nil {
+		t.Fatal(err)
+	}
+	report, err := s.InspectRegistry()
+	if err != nil || len(report.Entries) != 1 || report.Entries[0].Status != "valid" {
+		t.Fatalf("registry = %+v, %v", report, err)
+	}
+	if err := os.RemoveAll(stored); err != nil {
+		t.Fatal(err)
+	}
+	fixed, err := s.Repair(home, project)
+	if err != nil || len(fixed) != 1 || fixed[0].Kind != "broken" {
+		t.Fatalf("repair = %+v, %v", fixed, err)
+	}
+	if _, err := os.Lstat(link); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("junction remains: %v", err)
+	}
+}
+
+func TestImportPreservesJunctionsInsideSourceAsLinks(t *testing.T) {
+	s, _, project := windowsStore(t)
+	outside := t.TempDir()
+	writeFile(t, filepath.Join(outside, "shared", "notes.txt"), "notes")
+	source := filepath.Join(project, "guide")
+	writeFile(t, filepath.Join(source, "SKILL.md"), "---\nname: guide\n---\n")
+	junctionOrSkip(t, filepath.Join(outside, "shared"), filepath.Join(source, "shared"))
+	err := s.ImportSkill("guide", source, false, project)
+	if IsSymlinkPrivilegeError(err) {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if err != nil {
+		t.Fatalf("import = %v", err)
+	}
+	copied := filepath.Join(s.Path, "guide", "shared")
+	if info, err := os.Lstat(copied); err != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("junction was not preserved as a link: %v, %v", info, err)
+	}
+	assertContent(t, filepath.Join(copied, "notes.txt"), "notes")
+	assertJunction(t, filepath.Join(source, "shared"), filepath.Join(outside, "shared"))
+}
+
+func TestDeleteAndRenameWithStoreJunction(t *testing.T) {
+	s, home, project := windowsStore(t)
+	if _, err := s.CreateSkill("alpha", ""); err != nil {
+		t.Fatal(err)
+	}
+	alphaTarget, err := resolvedAbs(filepath.Join(s.Path, "alpha"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	alphaLink := filepath.Join(project, ".claude", "skills", "alpha")
+	junctionOrSkip(t, alphaTarget, alphaLink)
+
+	err = s.RenameSkill("alpha", "beta", home, project)
+	if IsSymlinkPrivilegeError(err) {
+		if delErr := s.DeleteSkill("alpha", home, project); delErr != nil {
+			t.Fatalf("delete after privilege skip = %v", delErr)
+		}
+		if _, statErr := os.Lstat(alphaLink); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("junction remained after delete: %v", statErr)
+		}
+		return
+	}
+	if err != nil {
+		t.Fatalf("rename with store junction = %v", err)
+	}
+	betaTarget, err := resolvedAbs(filepath.Join(s.Path, "beta"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolved, err := skillslock.ResolveReal(alphaLink)
+	if err != nil || resolved != betaTarget {
+		t.Fatalf("renamed link resolves to %q (err=%v), want %q", resolved, err, betaTarget)
+	}
+	if err := s.DeleteSkill("beta", home, project); err != nil {
+		t.Fatalf("delete with store link = %v", err)
+	}
+	if _, err := os.Lstat(alphaLink); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("link remains after delete: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(s.Path, "beta")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("stored skill remains after delete: %v", err)
+	}
+	if _, err := s.CreateSkill("gamma", ""); err != nil {
+		t.Fatal(err)
+	}
+	gammaTarget, err := resolvedAbs(filepath.Join(s.Path, "gamma"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	gammaLink := filepath.Join(project, ".claude", "skills", "gamma")
+	junctionOrSkip(t, gammaTarget, gammaLink)
+	if err := s.DeleteSkill("gamma", home, project); err != nil {
+		t.Fatalf("delete with direct store junction = %v", err)
+	}
+	if _, err := os.Lstat(gammaLink); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("gamma junction remains after delete: %v", err)
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/fxckcode/lazyskill/internal/agents"
+	"github.com/fxckcode/lazyskill/internal/skillslock"
 )
 
 func (s *Store) linksIn(dir, boundary, key string) ([]string, error) {
@@ -40,11 +41,18 @@ func (s *Store) linksIn(dir, boundary, key string) ([]string, error) {
 	}
 	var matches []string
 	for _, entry := range entries {
-		if entry.Type()&os.ModeSymlink == 0 {
+		if entry.Type()&(os.ModeSymlink|os.ModeIrregular) == 0 {
 			continue
 		}
 		link := filepath.Join(root.Name(), parent, entry.Name())
-		target, err := filepath.EvalSymlinks(link)
+		info, err := entry.Info()
+		if err != nil {
+			continue
+		}
+		if _, isLink, err := skillslock.ReadLinkIfLink(info, link); err != nil || !isLink {
+			continue
+		}
+		target, err := skillslock.ResolveReal(link)
 		if err == nil && agents.StoreKeyForTarget(storePath, target) == key {
 			matches = append(matches, entry.Name())
 		}

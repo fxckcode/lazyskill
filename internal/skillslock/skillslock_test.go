@@ -795,3 +795,43 @@ func TestWriteGlobalLockDefaults(t *testing.T) {
 		t.Errorf("lock = %+v, %v", lock, err)
 	}
 }
+
+func TestReadLinkIfLink(t *testing.T) {
+	base := t.TempDir()
+	dir, file := filepath.Join(base, "dir"), filepath.Join(base, "file.txt")
+	writeTree(t, base, map[string]string{"dir/SKILL.md": "a\n", "file.txt": "x"})
+	check := func(t *testing.T, path, wantTarget string, wantLink bool) {
+		t.Helper()
+		info, err := os.Lstat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		target, isLink, err := ReadLinkIfLink(info, path)
+		if err != nil || isLink != wantLink || target != wantTarget {
+			t.Fatalf("ReadLinkIfLink(%s) = %q, %v, %v; want %q, %v", path, target, isLink, err, wantTarget, wantLink)
+		}
+	}
+	t.Run("directory", func(t *testing.T) { check(t, dir, "", false) })
+	t.Run("regular file", func(t *testing.T) { check(t, file, "", false) })
+	t.Run("symlink", func(t *testing.T) {
+		link := filepath.Join(base, "symlink")
+		symlink(t, dir, link)
+		check(t, link, dir, true)
+	})
+	t.Run("junction", func(t *testing.T) {
+		link := filepath.Join(base, "junction")
+		junction(t, dir, link)
+		check(t, link, dir, true)
+	})
+	t.Run("broken junction", func(t *testing.T) {
+		missing, link := filepath.Join(base, "missing"), filepath.Join(base, "dangling")
+		if err := os.Mkdir(missing, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		junction(t, missing, link)
+		if err := os.Remove(missing); err != nil {
+			t.Fatal(err)
+		}
+		check(t, link, missing, true)
+	})
+}

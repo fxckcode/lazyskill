@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/fxckcode/lazyskill/internal/skillslock"
 	"gopkg.in/yaml.v3"
 )
 
@@ -145,7 +146,7 @@ func canonicalPath(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	resolved, err := filepath.EvalSymlinks(path)
+	resolved, err := skillslock.ResolveReal(path)
 	if err == nil || !errors.Is(err, os.ErrNotExist) {
 		return resolved, err
 	}
@@ -175,21 +176,14 @@ func ScanContext(ctx context.Context, homeDir, projectDir, storeDir string) ([]S
 	localSkills := make(map[localIdentity]*Skill)
 	storeRoot := ""
 	if storeDir != "" {
-		resolved, err := filepath.EvalSymlinks(storeDir)
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
+		resolved, err := skillslock.ResolveReal(storeDir)
+		if errors.Is(err, os.ErrNotExist) {
+			resolved, err = filepath.Abs(storeDir)
+		}
+		if err != nil {
 			return nil, err
 		}
-		if err == nil {
-			storeRoot, err = filepath.Abs(resolved)
-			if err != nil {
-				return nil, err
-			}
-		} else {
-			storeRoot, err = filepath.Abs(storeDir)
-			if err != nil {
-				return nil, err
-			}
-		}
+		storeRoot = resolved
 	}
 
 	collect := func(dir, agentID, scope string) error {
@@ -244,23 +238,21 @@ func ScanContext(ctx context.Context, homeDir, projectDir, storeDir string) ([]S
 				recordBroken(err)
 				continue
 			}
-			if info.Mode()&os.ModeSymlink != 0 {
+			// Windows junctions, which the skills CLI creates, count as symlinks.
+			target, isLink, err := skillslock.ReadLinkIfLink(info, path)
+			if isLink {
 				installation.IsSymlink = true
-				installation.SymlinkTarget, err = os.Readlink(path)
+				installation.SymlinkTarget = target
 				if err != nil {
 					recordBroken(err)
 					continue
 				}
-				resolved, err := filepath.EvalSymlinks(path)
+				resolved, err := skillslock.ResolveReal(path)
 				if err != nil {
 					recordBroken(err)
 					continue
 				}
 				if storeRoot != "" {
-					resolved, err = filepath.Abs(resolved)
-					if err != nil {
-						return err
-					}
 					linkedKey = StoreKeyForTarget(storeRoot, resolved)
 					installation.PointsToStore = linkedKey != "" && storedByKey[linkedKey] != nil
 				}
