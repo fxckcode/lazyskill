@@ -48,7 +48,7 @@ func (s *Store) git(args ...string) (string, error) {
 }
 
 func (s *Store) EnsureInit() error {
-	if err := os.MkdirAll(s.Path, 0755); err != nil {
+	if err := os.MkdirAll(s.Path, 0700); err != nil {
 		return err
 	}
 	if _, err := os.Lstat(filepath.Join(s.Path, ".git")); errors.Is(err, os.ErrNotExist) {
@@ -144,7 +144,7 @@ func (s *Store) ImportSkill(name, sourcePath string, replaceWithSymlink bool) er
 		return err
 	}
 	staged, backup := filepath.Join(tmp, "skill"), filepath.Join(tmp, "backup")
-	if err := os.Mkdir(staged, 0755); err != nil {
+	if err := os.Mkdir(staged, 0700); err != nil {
 		os.RemoveAll(tmp)
 		return err
 	}
@@ -152,6 +152,9 @@ func (s *Store) ImportSkill(name, sourcePath string, replaceWithSymlink bool) er
 		err = copyTree(source, staged)
 	} else {
 		err = copyFile(source, filepath.Join(staged, "SKILL.md"), info.Mode())
+		if err == nil {
+			err = os.Chmod(staged, 0755)
+		}
 	}
 	if err != nil {
 		os.RemoveAll(tmp)
@@ -202,14 +205,16 @@ func resolvedAbs(path string) (string, error) {
 }
 
 func copyTree(source, target string) error {
-	return filepath.WalkDir(source, func(path string, entry fs.DirEntry, walkErr error) error {
+	type directory struct {
+		path string
+		mode fs.FileMode
+	}
+	var dirs []directory
+	err := filepath.WalkDir(source, func(path string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
-		if path == source {
-			return nil
-		}
-		if strings.EqualFold(entry.Name(), ".git") {
+		if path != source && strings.EqualFold(entry.Name(), ".git") {
 			return fmt.Errorf("source skill contains Git metadata: %s", path)
 		}
 		rel, err := filepath.Rel(source, path)
@@ -217,12 +222,18 @@ func copyTree(source, target string) error {
 			return err
 		}
 		dest := filepath.Join(target, rel)
-		if entry.IsDir() {
-			return os.Mkdir(dest, 0755)
-		}
 		info, err := entry.Info()
 		if err != nil {
 			return err
+		}
+		if entry.IsDir() {
+			if path != source {
+				if err := os.Mkdir(dest, 0700); err != nil {
+					return err
+				}
+			}
+			dirs = append(dirs, directory{dest, info.Mode().Perm()})
+			return nil
 		}
 		if info.Mode()&os.ModeSymlink != 0 {
 			link, err := os.Readlink(path)
@@ -236,6 +247,15 @@ func copyTree(source, target string) error {
 		}
 		return copyFile(path, dest, info.Mode())
 	})
+	if err != nil {
+		return err
+	}
+	for i := len(dirs) - 1; i >= 0; i-- {
+		if err := os.Chmod(dirs[i].path, dirs[i].mode); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func copyFile(source, target string, mode fs.FileMode) error {

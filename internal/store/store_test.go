@@ -63,6 +63,41 @@ func TestEnsureInitAndEmptyHistory(t *testing.T) {
 	}
 }
 
+func TestImportPreservesDirectoryPermissions(t *testing.T) {
+	root := t.TempDir()
+	s := New(filepath.Join(root, "store"))
+	source := filepath.Join(root, "private-skill")
+	nested := filepath.Join(source, "assets")
+	writeFile(t, filepath.Join(source, "SKILL.md"), "# Private")
+	writeFile(t, filepath.Join(nested, "note.txt"), "Private asset")
+	if err := os.Chmod(source, 0710); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(nested, 0500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		os.Chmod(nested, 0700)
+		os.Chmod(filepath.Join(s.Path, "private", "assets"), 0700)
+	})
+	if err := s.ImportSkill("private", source, false); err != nil {
+		t.Fatal(err)
+	}
+	for path, want := range map[string]os.FileMode{
+		s.Path:                           0700,
+		filepath.Join(s.Path, "private"): 0710,
+		filepath.Join(s.Path, "private", "assets"): 0500,
+	} {
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := info.Mode().Perm(); got != want {
+			t.Errorf("%s permissions = %04o, want %04o", path, got, want)
+		}
+	}
+}
+
 func TestImportShareUpdateDiffAndRestore(t *testing.T) {
 	root := t.TempDir()
 	s := New(filepath.Join(root, "store"))
