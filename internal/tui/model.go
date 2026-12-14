@@ -1,6 +1,9 @@
 package tui
 
 import (
+	"errors"
+	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 
@@ -299,6 +302,16 @@ func (m *Model) importSkill() {
 	if len(skill.Installations) == 0 {
 		m.setStatus("No installation to import", nil)
 		return
+	}
+	if filepath.IsLocal(skill.Name) && filepath.Base(skill.Name) == skill.Name {
+		destination := filepath.Join(m.store.Path, skill.Name)
+		if _, err := os.Lstat(destination); err == nil {
+			m.setStatus("Import failed", fmt.Errorf("store path %s already exists; choose a different skill name", destination))
+			return
+		} else if !errors.Is(err, os.ErrNotExist) {
+			m.setStatus("Import failed", err)
+			return
+		}
 	}
 	source := skill.Installations[0].Path
 	if installation := installationFor(skill, agents.Supported[m.cursor[agentsPane]].ID, m.scope); installation != nil {

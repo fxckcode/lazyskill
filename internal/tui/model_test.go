@@ -160,6 +160,37 @@ func TestAdoptShareUnshareAndScope(t *testing.T) {
 	}
 }
 
+func TestAdoptRefusesAnExistingStorePath(t *testing.T) {
+	home, project, storage := newTestPaths(t)
+	storedSource := filepath.Join(t.TempDir(), "original.md")
+	const original = "---\nname: renamed\n---\n# Stored copy"
+	writeSkill(t, storedSource, original)
+	if err := storage.ImportSkill("guide", storedSource, false); err != nil {
+		t.Fatal(err)
+	}
+	local := filepath.Join(project, ".pi/skills/guide.md")
+	const localBody = "# Local copy"
+	writeSkill(t, local, localBody)
+	m := New(home, project, storage)
+	if skill := m.selectedSkill(); skill == nil || skill.Name != "guide" || skill.InStore {
+		t.Fatalf("expected local guide to be selected, got %+v", skill)
+	}
+	press(m, "i")
+	if !m.failed || !strings.Contains(m.status, "already exists") {
+		t.Fatalf("expected import collision error, got %q", m.status)
+	}
+	stored := filepath.Join(storage.Path, "guide", "SKILL.md")
+	if got, err := os.ReadFile(stored); err != nil || string(got) != original {
+		t.Fatalf("stored copy changed: %q, %v", got, err)
+	}
+	if info, err := os.Lstat(local); err != nil || !info.Mode().IsRegular() {
+		t.Fatalf("local skill should remain a regular file: %v, %v", info, err)
+	}
+	if got, err := os.ReadFile(local); err != nil || string(got) != localBody {
+		t.Fatalf("local copy changed: %q, %v", got, err)
+	}
+}
+
 func TestVersionDiffAndRestore(t *testing.T) {
 	home, project, storage := newTestPaths(t)
 	source := filepath.Join(project, ".pi/skills/guide/SKILL.md")
