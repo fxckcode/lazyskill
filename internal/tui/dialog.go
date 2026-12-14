@@ -360,13 +360,21 @@ func (m *Model) showDoctor(issues []store.DoctorIssue, err error) {
 		m.setStatus("Doctor failed", err)
 		return
 	}
-	if len(issues) == 0 {
+	report, reportErr := m.store.InspectRegistry()
+	if len(issues) == 0 && (reportErr != nil || !report.Incomplete) {
 		m.dialog = &dialog{title: "Doctor", detail: "No issues found"}
 		return
 	}
 	details := []string{"Repair store issues and remove broken managed links? (y/n)", ""}
 	for _, issue := range issues {
 		details = append(details, issue.Kind+" · "+issue.Path, issue.Detail)
+	}
+	if reportErr == nil && report.Incomplete {
+		details = append(details, "", "Registry verification guide (incomplete registry):")
+		for _, entry := range report.Entries {
+			details = append(details, "["+entry.Status+"] "+entry.Path+" ("+entry.Key+")")
+		}
+		details = append(details, report.Guidance...)
 	}
 	m.dialog = &dialog{title: "Doctor", detail: strings.Join(details, "\n"), confirm: true, submit: func(string) tea.Cmd {
 		return m.perform("Repair", func() error {

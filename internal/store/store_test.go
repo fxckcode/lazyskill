@@ -526,3 +526,46 @@ func TestExplainWindowsSymlinkPrivilege(t *testing.T) {
 		t.Fatalf("missing guidance: %s", ExplainSymlinkError(err))
 	}
 }
+
+func TestInspectRegistryReadOnlyVerification(t *testing.T) {
+	root := t.TempDir()
+	s := New(root)
+	target := filepath.Join(root, "guide")
+	if err := os.Mkdir(target, 0755); err != nil {
+		t.Fatal(err)
+	}
+	valid := filepath.Join(t.TempDir(), "valid")
+	if err := os.Symlink(target, valid); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	wrong := filepath.Join(t.TempDir(), "wrong")
+	if err := os.Symlink(t.TempDir(), wrong); err != nil {
+		t.Fatal(err)
+	}
+	missing := filepath.Join(t.TempDir(), "missing")
+	if err := s.saveRegistry(linkRegistry{links: map[string]string{valid: "guide", wrong: "guide", missing: "guide"}, incomplete: true}); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(filepath.Join(root, registryFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	report, err := s.InspectRegistry()
+	if err != nil {
+		t.Fatal(err)
+	}
+	statuses := map[string]string{}
+	for _, entry := range report.Entries {
+		statuses[entry.Path] = entry.Status
+	}
+	if !report.Incomplete || len(report.Guidance) == 0 || statuses[valid] != "valid" || statuses[missing] != "missing" || statuses[wrong] != "wrong_target" {
+		t.Fatalf("report: %+v", report)
+	}
+	after, err := os.ReadFile(filepath.Join(root, registryFile))
+	if err != nil || string(before) != string(after) {
+		t.Fatal("registry modified")
+	}
+	if _, err := os.Stat(filepath.Join(root, ".git")); !os.IsNotExist(err) {
+		t.Fatal("inspection initialized store")
+	}
+}

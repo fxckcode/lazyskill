@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -1115,5 +1116,62 @@ func TestActionsContextAndSymlinkWarningT5(t *testing.T) {
 	m.height = 40
 	if !strings.Contains(strings.Join(m.previewLines(), "\n"), "Shared impact: edits apply to") {
 		t.Fatal(m.previewLines())
+	}
+}
+
+func TestMouseClickFocusesPanesSelectsRowsAndCyclesPreviewTab(t *testing.T) {
+	home, project, storage := newTestPaths(t)
+	writeSkill(t, filepath.Join(project, ".pi/skills/a/SKILL.md"), "a")
+	if _, err := storage.CreateSkill("b", "first"); err != nil {
+		t.Fatal(err)
+	}
+	writeSkill(t, filepath.Join(storage.Path, "b", "SKILL.md"), "second body\n")
+	if err := storage.UpdateSkill("b", "second version"); err != nil {
+		t.Fatal(err)
+	}
+	m := testModel(home, project, storage)
+	m.detect = func(string, string) []agents.DetectedAgent { return agents.DetectWith("", "", nil) }
+	m.detected = m.detect(home, project)
+	m.width, m.height = 100, 40
+	l := m.layout()
+	click := func(x, y int) {
+		deliver(m, tea.MouseMsg{X: x, Y: y, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+	}
+	click(1, 3)
+	if m.focus != skillsPane || m.cursor[skillsPane] != 1 || len(m.versions) < 2 {
+		t.Fatalf("skills: focus=%v cursor=%v versions=%d", m.focus, m.cursor, len(m.versions))
+	}
+	click(1, l.skills+3)
+	if m.focus != agentsPane || m.cursor[agentsPane] != 1 {
+		t.Fatalf("agents: focus=%v cursor=%v", m.focus, m.cursor)
+	}
+	click(1, l.skills+l.agents+3)
+	if m.focus != versionsPane || m.cursor[versionsPane] != 1 || m.tabs != 1 || strings.TrimSpace(m.diff) == "" {
+		t.Fatalf("versions: focus=%v cursor=%v tab=%d diff=%q", m.focus, m.cursor, m.tabs, m.diff)
+	}
+	tab := m.tabs
+	click(l.left+1, 1)
+	if m.focus != previewPane || m.tabs != (tab+1)%3 {
+		t.Fatalf("preview tab: focus=%v tab=%d", m.focus, m.tabs)
+	}
+	m.dialog = &dialog{title: "open"}
+	tab = m.tabs
+	click(l.left+1, 1)
+	if m.tabs != tab {
+		t.Fatal("dialog click changed tab")
+	}
+}
+func TestDoctorDialogShowsIncompleteRegistryGuidance(t *testing.T) {
+	home, project, storage := newTestPaths(t)
+	missing := filepath.Join(project, "missing")
+	data, err := json.Marshal(map[string]interface{}{"incomplete": true, missing: "guide"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeSkill(t, filepath.Join(storage.Path, ".lazyskill-links.json"), string(data))
+	m := testModel(home, project, storage)
+	press(m, "D")
+	if m.dialog == nil || !strings.Contains(m.dialog.detail, "Registry verification guide") || !strings.Contains(m.dialog.detail, "[missing]") {
+		t.Fatalf("dialog: %+v", m.dialog)
 	}
 }

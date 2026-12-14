@@ -340,6 +340,65 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, m.refresh()
 	case tea.MouseMsg:
+		if msg.Button == tea.MouseButtonLeft && msg.Action == tea.MouseActionPress && m.dialog == nil && !m.help && !m.filter {
+			l := m.layout()
+			if msg.X < 0 || msg.Y < 0 || msg.Y >= l.body || msg.X >= m.width {
+				break
+			}
+			if msg.X < l.left {
+				if msg.Y < l.skills {
+					if m.focus != skillsPane {
+						m.setFocus(skillsPane)
+					}
+					row := msg.Y - 2
+					if row >= 0 && row < l.skills-3 && len(m.matches) > 0 {
+						start, end := window(m.cursor[skillsPane], len(m.matches), l.skills-3)
+						idx := start + row
+						if idx < end && idx != m.cursor[skillsPane] {
+							m.cursor[skillsPane] = idx
+							m.loadVersions()
+						}
+					}
+				} else if msg.Y < l.skills+l.agents {
+					if m.focus != agentsPane {
+						m.setFocus(agentsPane)
+					}
+					visible := m.visibleAgents()
+					row := msg.Y - l.skills - 2
+					if row >= 0 && row < l.agents-3 {
+						start, end := window(m.cursor[agentsPane], len(visible), l.agents-3)
+						idx := start + row
+						if idx < end {
+							m.cursor[agentsPane] = idx
+						}
+					}
+				} else {
+					if m.focus != versionsPane {
+						m.setFocus(versionsPane)
+					}
+					vh := l.body - l.skills - l.agents
+					row := msg.Y - l.skills - l.agents - 2
+					if row >= 0 && row < vh-3 && len(m.versions) > 0 {
+						start, end := window(m.cursor[versionsPane], len(m.versions), vh-3)
+						idx := start + row
+						if idx < end && idx != m.cursor[versionsPane] {
+							m.cursor[versionsPane] = idx
+							m.previewOffset = 0
+							m.loadDiff()
+						}
+					}
+				}
+			} else {
+				if m.focus != previewPane {
+					m.setFocus(previewPane)
+				}
+				if msg.Y == 1 {
+					m.tabs = (m.tabs + 1) % 3
+					m.previewOffset = 0
+					m.loadDiff()
+				}
+			}
+		}
 		switch msg.Button {
 		case tea.MouseButtonWheelUp:
 			m.scrollPreview(-3)

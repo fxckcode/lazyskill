@@ -25,6 +25,7 @@ var helpText = strings.Join([]string{
 	"m                     Open contextual actions menu",
 	"1 / 2 / 3 / 4         Focus Skills, Agents, Versions, Preview",
 	"Tab / Shift+Tab       Cycle focus forward / back",
+	"Click                 Focus pane, select row, or cycle Preview tab",
 	"j / k, ↑ / ↓          Select next / previous row",
 	"/                     Filter skills by name or description",
 	"Enter / Esc           Leave filter; Esc again clears it",

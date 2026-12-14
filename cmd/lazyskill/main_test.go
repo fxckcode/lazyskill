@@ -693,3 +693,34 @@ func TestDoctorReportsSymlinkProbeFailure(t *testing.T) {
 		t.Fatalf("doctor output: %s", out.String())
 	}
 }
+
+func TestDoctorPrintsIncompleteRegistryGuidance(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	root := t.TempDir()
+	missing := filepath.Join(t.TempDir(), "missing")
+	data, err := json.Marshal(map[string]interface{}{"incomplete": true, missing: "guide"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(filepath.Join(root, ".lazyskill-links.json"), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	args := []string{"--store", root, "--dir", t.TempDir(), "doctor"}
+	if err = run(args, &out, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "Registry verification guide") || !strings.Contains(out.String(), "[missing]") {
+		t.Fatalf("output: %s", out.String())
+	}
+	out.Reset()
+	if err = run(append(args, "--json"), &out, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	var issues []store.DoctorIssue
+	if err = json.Unmarshal(out.Bytes(), &issues); err != nil {
+		t.Fatal(err)
+	}
+}

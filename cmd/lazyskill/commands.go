@@ -316,6 +316,23 @@ func (o commandOptions) run(command string, args []string, home, project string,
 		if o.json {
 			return encode.Encode(issues)
 		}
+		if !o.fix {
+			if report, err := storage.InspectRegistry(); err == nil && report.Incomplete {
+				if _, err := fmt.Fprintln(out, "Registry verification guide (incomplete registry):"); err != nil {
+					return err
+				}
+				for _, entry := range report.Entries {
+					if _, err := fmt.Fprintf(out, "[%s] %s (%s)\n", entry.Status, entry.Path, entry.Key); err != nil {
+						return err
+					}
+				}
+				for _, step := range report.Guidance {
+					if _, err := fmt.Fprintln(out, step); err != nil {
+						return err
+					}
+				}
+			}
+		}
 		if len(issues) == 0 {
 			return writeText("message", empty)
 		}

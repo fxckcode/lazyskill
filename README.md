@@ -49,9 +49,11 @@ never initialize a Git store.
 | `unshare <key> --agent <id\|all> [--scope global\|project] [--include-undetected]` | Remove managed links without removing local copies; `all` targets detected agents and existing managed links by default |
 | `update <key> [--message <text>]` | Save a local version without fetching from a remote |
 | `update <key> --upstream` | Update from the installed Git source; conflicts leave the stored skill unchanged |
+| `update --check [<key> \| --all]` | Check Git sources for updates without changing the store |
+| `update --upstream --all` | Update all eligible Git sources and report individual results |
 | `history <key>`, `diff <key> [<from> [<to>]]` | Show versions, working changes, a commit patch, or a diff between two versions |
 | `restore <key> <commit>` / `checkout <key> <commit>` | Restore a saved snapshot with a new commit; works after a delete |
-| `doctor [--fix]` | Check store and installation health. With `--fix`, recover interrupted operations, repair a corrupt or missing registry using its last-known-good snapshot if available, and remove only owned broken links. |
+| `doctor [--fix]` | Check store and installation health, Windows symlink privileges, and incomplete-registry verification guidance. With `--fix`, recover interrupted operations, repair a corrupt or missing registry using its last-known-good snapshot if available, and remove only owned broken links. |
 | `version` | Print the build version |
 
 The default store is `~/.local/share/lazyskill/store`. To start, select a skill
@@ -90,6 +92,9 @@ to the directory you launch from or set with `--dir`.
 
 | Key | Action |
 | --- | --- |
+| `m` | Open contextual actions menu |
+| `C` | Check all Git sources for updates on demand |
+| Mouse click | Focus pane, select row, or cycle Preview tabs |
 | `1` / `2` / `3` / `4`, Tab / Shift+Tab | Focus Skills, Agents, Versions, or Preview |
 | `j` / `k`, ↑ / ↓ | Move within the focused pane |
 | `[` / `]` | Switch between Content, Diff, and Info tabs |
@@ -112,5 +117,5 @@ to the directory you launch from or set with `--dir`.
 | `q` / Ctrl+C | Quit |
 
 Skill badges: `G` global, `P` project, `S` in the store, `L` number of linked
-agents, and `*` unsaved changes. Compatible agents that read the same
+agents, `*` unsaved changes, and `↑` an update available. Compatible agents that read the same
 `.agents/skills` directory will see the same links.
