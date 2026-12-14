@@ -102,7 +102,7 @@ func TestScanStoreAndSymlinks(t *testing.T) {
 	if shared.Name != "shared" || shared.Description != "hello world" || shared.Content != body ||
 		!shared.InStore || shared.StorePath != filepath.Join(root, "store-alias", "different-dir") ||
 		len(shared.Installations) != 2 || !shared.Installations[0].PointsToStore ||
-		shared.Installations[0].SymlinkTarget != "../../../store-alias/different-dir" ||
+		shared.Installations[0].SymlinkTarget != filepath.FromSlash("../../../store-alias/different-dir") ||
 		shared.Installations[1].IsSymlink {
 		t.Fatalf("unexpected shared skill: %+v", shared)
 	}
