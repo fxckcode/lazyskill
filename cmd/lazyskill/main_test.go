@@ -11,6 +11,76 @@ import (
 	"testing"
 )
 
+func TestCommandHelpUsageAndPartialBulkOutput(t *testing.T) {
+	for command := range commandUsage {
+		for _, flag := range []string{"--help", "-h"} {
+			var out bytes.Buffer
+			if err := run([]string{command, flag}, &out, &out); err != nil || !strings.Contains(out.String(), command) {
+				t.Fatalf("%s %s: %q, %v", command, flag, out.String(), err)
+			}
+		}
+	}
+	for _, args := range [][]string{{"unknown"}, {"list", "--unknown"}, {"delete"}, {"share", "guide", "--agent", "all", "--scope", "bad"}} {
+		var usage usageError
+		if err := run(args, io.Discard, io.Discard); !errors.As(err, &usage) {
+			t.Fatalf("%v must be a usage error: %v", args, err)
+		}
+	}
+	store, project := filepath.Join(t.TempDir(), "store"), t.TempDir()
+	args := []string{"--store", store, "--dir", project}
+	if err := run(append(args, "create", "guide"), io.Discard, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	conflicting := filepath.Join(project, ".cursor", "skills", "guide")
+	if err := os.MkdirAll(conflicting, 0700); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	err := run(append(args, "share", "guide", "--agent", "all", "--scope", "project", "--json"), &out, io.Discard)
+	var results []struct{ Agent, Error string }
+	if decodeErr := json.Unmarshal(out.Bytes(), &results); err == nil || decodeErr != nil || len(results) != 9 {
+		t.Fatalf("partial share: %s, %v, %v", out.String(), err, decodeErr)
+	}
+	if results[0].Error != "" || results[2].Agent != "cursor" || results[2].Error == "" {
+		t.Fatalf("unexpected target results: %+v", results)
+	}
+}
+
+func TestExplicitPathAndDuplicateJSON(t *testing.T) {
+	home, project, store := t.TempDir(), t.TempDir(), filepath.Join(t.TempDir(), "store")
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	args := []string{"--store", store, "--dir", project}
+	claude, pi := filepath.Join(home, ".claude", "skills", "deploy.md"), filepath.Join(project, ".pi", "skills", "deploy.md")
+	for path, body := range map[string]string{claude: "Claude", pi: "Pi"} {
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("---\nname: deploy\n---\n"+body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := run(append(args, "import", pi), io.Discard, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if err := run(append(args, "show", claude), &out, io.Discard); err != nil || !strings.Contains(out.String(), "Claude") {
+		t.Fatalf("explicit path redirected: %q, %v", out.String(), err)
+	}
+	out.Reset()
+	if err := run(append(args, "duplicate", "deploy", "copy", "--json"), &out, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	var result map[string]string
+	if err := json.Unmarshal(out.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	content, err := os.ReadFile(filepath.Join(result["path"], "SKILL.md"))
+	if err != nil || !strings.Contains(string(content), "name: copy\n---\nPi") {
+		t.Fatalf("duplicate: %q, %v", content, err)
+	}
+}
+
 func TestVersion(t *testing.T) {
 	t.Setenv("HOME", "")
 	var output bytes.Buffer
@@ -44,9 +114,10 @@ func TestList(t *testing.T) {
 		t.Fatal(err)
 	}
 	lines := strings.Split(strings.TrimSpace(output.String()), "\n")
-	if len(lines) != 3 || strings.Join(strings.Fields(lines[0]), " ") != "Name Store Scopes Agents" ||
-		strings.Join(strings.Fields(lines[1]), " ") != "guide yes global, project Antigravity, Pi" ||
-		strings.Join(strings.Fields(lines[2]), " ") != "stored-only yes - -" {
+	if len(lines) != 4 || strings.Join(strings.Fields(lines[0]), " ") != "Name Store Scopes Agents" ||
+		strings.Join(strings.Fields(lines[1]), " ") != "guide yes - -" ||
+		strings.Join(strings.Fields(lines[2]), " ") != "guide no global, project Antigravity, Pi" ||
+		strings.Join(strings.Fields(lines[3]), " ") != "stored-only yes - -" {
 		t.Fatalf("unexpected list:\n%s", output.String())
 	}
 }

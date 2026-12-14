@@ -1,9 +1,12 @@
 package store
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/gofrs/flock"
 )
@@ -13,9 +16,21 @@ func (s *Store) lock(run func() error) (err error) {
 		return err
 	}
 	lock := flock.New(filepath.Join(s.Path, ".lazyskill.lock"))
-	if err := lock.Lock(); err != nil {
-		return err
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	acquired, err := lock.TryLockContext(ctx, 50*time.Millisecond)
+	if errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Errorf("timed out waiting for skill store lock: %w", err)
+	}
+	if err != nil {
+		return fmt.Errorf("acquire skill store lock: %w", err)
+	}
+	if !acquired {
+		return errors.New("timed out waiting for skill store lock")
 	}
 	defer func() { err = errors.Join(err, lock.Close()) }()
+	if err := s.recoverMutation(); err != nil {
+		return err
+	}
 	return run()
 }

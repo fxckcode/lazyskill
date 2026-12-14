@@ -46,6 +46,12 @@ func special(m *Model, key tea.KeyType) {
 }
 
 func deliver(m *Model, msg tea.Msg) {
+	if batch, ok := msg.(tea.BatchMsg); ok {
+		for _, cmd := range batch {
+			deliver(m, cmd())
+		}
+		return
+	}
 	_, cmd := m.Update(msg)
 	if cmd != nil {
 		deliver(m, cmd())
@@ -389,13 +395,74 @@ func TestPreviewFocusMouseScrollErrorDetailsAndRefresh(t *testing.T) {
 	if cmd == nil {
 		t.Fatal("idle tick did not schedule a scan")
 	}
-	for _, next := range cmd().(tea.BatchMsg) {
-		if m.loading {
-			deliver(m, next())
-		}
+	_, nextTick := m.Update(cmd())
+	if nextTick == nil {
+		t.Fatal("periodic scan did not schedule its next tick")
 	}
 	if !strings.Contains(m.View(), "changed externally") {
 		t.Fatal("periodic scan did not update preview")
+	}
+	if m.loading || strings.Contains(m.View(), "Scanning skills") {
+		t.Fatal("periodic scan left its progress state visible")
+	}
+}
+
+func TestUndoAndDuplicateDialogs(t *testing.T) {
+	home, project, storage := newTestPaths(t)
+	m := testModel(home, project, storage)
+	press(m, "z")
+	if m.dialog == nil || m.dialog.detail != "No deleted skills" {
+		t.Fatal("missing empty deleted-skill state")
+	}
+	special(m, tea.KeyEsc)
+	if _, err := storage.CreateSkill("guide", "Instructions"); err != nil {
+		t.Fatal(err)
+	}
+	if err := storage.DeleteSkill("guide", home, project); err != nil {
+		t.Fatal(err)
+	}
+	press(m, "z")
+	if m.dialog == nil || m.dialog.text != "guide" {
+		t.Fatal("expected deleted guide")
+	}
+	special(m, tea.KeyEnter)
+	if skill := m.selectedSkill(); skill == nil || skill.Name != "guide" {
+		t.Fatal("restored skill not selected")
+	}
+	press(m, "y", "copy")
+	special(m, tea.KeyEnter)
+	if skill := m.selectedSkill(); skill == nil || skill.Name != "copy" {
+		t.Fatal("duplicated skill not selected")
+	}
+}
+
+func TestStoreQueriesAreDeferredAndCancelable(t *testing.T) {
+	home, project, storage := newTestPaths(t)
+	if _, err := storage.CreateSkill("guide", ""); err != nil {
+		t.Fatal(err)
+	}
+	m := New(home, project, storage)
+	_, history := m.Update(m.refresh()())
+	if history == nil || !m.reading || len(m.versions) != 0 {
+		t.Fatal("history was not deferred")
+	}
+	deliver(m, history())
+	_, diff := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("3")})
+	if diff == nil || !m.reading || m.diff != "" {
+		t.Fatal("diff was not deferred")
+	}
+	special(m, tea.KeyEsc)
+	deliver(m, diff())
+	if m.reading || m.diff != "" {
+		t.Fatal("canceled diff was applied")
+	}
+	_, doctor := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("D")})
+	if doctor == nil || !m.checking || m.dialog != nil {
+		t.Fatal("doctor was not deferred")
+	}
+	deliver(m, doctor())
+	if m.checking || m.dialog == nil {
+		t.Fatal("doctor result was not applied")
 	}
 }
 

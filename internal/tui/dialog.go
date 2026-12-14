@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
@@ -8,6 +9,8 @@ import (
 	"strings"
 
 	tea "github.com/charmbracelet/bubbletea"
+
+	"github.com/fxckcode/lazyskill/internal/store"
 )
 
 type dialog struct {
@@ -80,34 +83,39 @@ func (m *Model) handleDialog(key tea.KeyMsg) tea.Cmd {
 func (m *Model) newDialog() {
 	m.dialog = &dialog{title: "New skill", submit: func(name string) tea.Cmd {
 		name = strings.TrimSpace(name)
-		if _, err := m.store.CreateSkill(name, ""); err != nil {
-			m.setStatus("Create failed", err)
-			return nil
-		}
 		m.query = ""
 		m.selectNext = filepath.Join(m.store.Path, name)
-		m.setStatus("Created "+name, nil)
-		return m.refresh()
+		cmd := m.perform("Created "+name, func() error {
+			_, err := m.store.CreateSkill(name, "")
+			return err
+		})
+		m.busy = "Creating " + name
+		return cmd
 	}}
 }
 
-func (m *Model) snapshotDialog() {
+func (m *Model) snapshotDialog() tea.Cmd {
 	skill := m.selectedSkill()
 	if skill == nil || !skill.InStore {
 		m.setStatus("Import a skill with i before saving a version", nil)
-		return
+		return nil
 	}
-	if !m.dirty[skill.StorePath] {
-		dirty, err := m.store.IsDirty(storeKey(skill))
-		if err != nil || !dirty {
-			m.setStatus("No changes to save", err)
-			return
+	key, label, storage, identity := storeKey(skill), skill.Name, m.store, skill.Identity()
+	return m.queryStore(func(ctx context.Context) func(*Model) {
+		dirty, err := storage.IsDirtyContext(ctx, key)
+		return func(m *Model) {
+			if current := m.selectedSkill(); current == nil || current.Identity() != identity || m.dialog != nil {
+				return
+			}
+			if err != nil || !dirty {
+				m.setStatus("No changes to save", err)
+				return
+			}
+			m.dialog = &dialog{title: "Snapshot commit message", text: "Update " + label, submit: func(message string) tea.Cmd {
+				return m.perform("Snapshot "+key, func() error { return storage.UpdateSkill(key, message) })
+			}}
 		}
-	}
-	key := storeKey(skill)
-	m.dialog = &dialog{title: "Snapshot commit message", text: "Update " + skill.Name, submit: func(message string) tea.Cmd {
-		return m.perform("Snapshot "+key, func() error { return m.store.UpdateSkill(key, message) })
-	}}
+	})
 }
 
 func (m *Model) restoreDialog() {
@@ -168,8 +176,33 @@ func (m *Model) batchDialog() {
 	}}
 }
 
-func (m *Model) doctorDialog() {
-	issues, err := m.store.Doctor(m.home, m.project)
+func (m *Model) duplicateDialog() {
+	skill := m.selectedSkill()
+	if skill == nil || !skill.InStore {
+		m.setStatus("Select a stored skill to duplicate", nil)
+		return
+	}
+	key, storage := storeKey(skill), m.store
+	m.dialog = &dialog{title: "Duplicate " + key, detail: "Enter a new store key", submit: func(input string) tea.Cmd {
+		name := strings.TrimSpace(input)
+		m.query = ""
+		m.selectNext = filepath.Join(storage.Path, name)
+		return m.perform("Duplicated "+key+" to "+name, func() error {
+			_, err := storage.DuplicateSkill(key, name)
+			return err
+		})
+	}}
+}
+
+func (m *Model) doctorDialog() tea.Cmd {
+	storage, home, project := m.store, m.home, m.project
+	return m.queryStore(func(ctx context.Context) func(*Model) {
+		issues, err := storage.DoctorContext(ctx, home, project)
+		return func(m *Model) { m.showDoctor(issues, err) }
+	})
+}
+
+func (m *Model) showDoctor(issues []store.DoctorIssue, err error) {
 	if err != nil {
 		m.setStatus("Doctor failed", err)
 		return
@@ -188,6 +221,38 @@ func (m *Model) doctorDialog() {
 			return err
 		})
 	}}
+}
+
+func (m *Model) undoDialog() tea.Cmd {
+	storage := m.store
+	return m.queryStore(func(ctx context.Context) func(*Model) {
+		deleted, err := storage.DeletedSkillsContext(ctx)
+		return func(m *Model) {
+			if err != nil {
+				m.setStatus("Find deleted skills failed", err)
+				return
+			}
+			if len(deleted) == 0 {
+				m.dialog = &dialog{title: "Restore deleted skill", detail: "No deleted skills"}
+				return
+			}
+			keys := make([]string, 0, len(deleted))
+			for _, skill := range deleted {
+				keys = append(keys, skill.Key)
+			}
+			m.dialog = &dialog{title: "Restore deleted skill", text: keys[0], detail: strings.Join(keys, "\n"), submit: func(input string) tea.Cmd {
+				for _, skill := range deleted {
+					if skill.Key == strings.TrimSpace(input) {
+						m.query = ""
+						m.selectNext = filepath.Join(storage.Path, skill.Key)
+						return m.perform("Restored "+skill.Key, func() error { return storage.RestoreDeletedSkill(skill.Key, skill.CommitHash) })
+					}
+				}
+				m.setStatus("Choose a deleted skill key", nil)
+				return nil
+			}}
+		}
+	})
 }
 
 func (m *Model) installDialog() {

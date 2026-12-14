@@ -13,6 +13,33 @@ import (
 
 const sourceManifest = ".lazyskill-source.json"
 
+func isolateGit(cmd *exec.Cmd) {
+	for _, entry := range os.Environ() {
+		if !strings.HasPrefix(strings.ToUpper(entry), "GIT_") {
+			cmd.Env = append(cmd.Env, entry)
+		}
+	}
+	cmd.Env = append(cmd.Env, "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull,
+		"GIT_TERMINAL_PROMPT=0", "GIT_ATTR_NOSYSTEM=1", "GIT_CONFIG_COUNT=3",
+		"GIT_CONFIG_KEY_0=core.hooksPath", "GIT_CONFIG_VALUE_0="+os.DevNull,
+		"GIT_CONFIG_KEY_1=protocol.ext.allow", "GIT_CONFIG_VALUE_1=never",
+		"GIT_CONFIG_KEY_2=core.attributesFile", "GIT_CONFIG_VALUE_2="+os.DevNull)
+}
+
+func (s *Store) rejectSubmodules(revision string) error {
+	tree, err := s.git("ls-tree", "-rz", revision)
+	if err != nil {
+		return err
+	}
+	for _, entry := range strings.Split(tree, "\x00") {
+		mode, path, _ := strings.Cut(entry, "\t")
+		if strings.HasPrefix(mode, "160000 ") || strings.EqualFold(filepath.Base(path), ".gitmodules") {
+			return fmt.Errorf("Git submodules are not supported: %s", path)
+		}
+	}
+	return nil
+}
+
 type Upstream struct {
 	URL    string `json:"url"`
 	Ref    string `json:"ref"`
@@ -103,11 +130,14 @@ func (s *Store) syncUpstream(name string, source Upstream) error {
 	defer os.RemoveAll(tmp)
 	work := filepath.Join(tmp, "checkout")
 	args := []string{"-c", "protocol.ext.allow=never", "clone", "--no-checkout", "-c", "core.autocrlf=false", "--", remote, work}
-	output, err := exec.Command("git", args...).CombinedOutput()
+	cmd := exec.Command("git", args...)
+	isolateGit(cmd)
+	output, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("clone upstream: %w: %s", err, strings.TrimSpace(string(output)))
 	}
 	repo := New(work)
+	repo.isolated = true
 	ref := source.Ref
 	if ref == "" {
 		ref = "HEAD"
@@ -126,6 +156,12 @@ func (s *Store) syncUpstream(name string, source Upstream) error {
 	if revision == source.Commit {
 		return nil
 	}
+	if err := repo.rejectSubmodules(revision); err != nil {
+		return err
+	}
+	if err := repo.snapshotAttributes(); err != nil {
+		return err
+	}
 	for _, config := range [][2]string{{"user.name", "lazyskill"}, {"user.email", "lazyskill@local"}, {"commit.gpgsign", "false"}} {
 		if _, err := repo.git("config", "--local", config[0], config[1]); err != nil {
 			return err
@@ -143,6 +179,9 @@ func (s *Store) syncUpstream(name string, source Upstream) error {
 		base, err := repo.revision(source.Commit)
 		if err != nil {
 			return fmt.Errorf("previous upstream version is no longer available: %w", err)
+		}
+		if err := repo.rejectSubmodules(base); err != nil {
+			return err
 		}
 		if _, err := repo.git("checkout", "--detach", base); err != nil {
 			return err

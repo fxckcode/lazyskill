@@ -51,12 +51,24 @@ func run(args []string, stdout, stderr io.Writer) error {
 	flags.BoolVar(&opts.keepCopy, "keep-copy", false, "do not replace the imported source with a link")
 	flags.BoolVar(&opts.fix, "fix", false, "remove broken links into the store")
 	flags.BoolVar(&opts.upstream, "upstream", false, "merge changes from the installed Git upstream")
+	ordered := interspersed(flags, args)
 	flags.Usage = func() {
+		if end := len(ordered) - 1; end >= 0 {
+			for i := end - 1; i >= 0; i-- {
+				if ordered[i] == "--" {
+					if usage, ok := commandUsage[ordered[i+1]]; ok {
+						fmt.Fprintln(flags.Output(), "Usage: lazyskill [--dir DIR] [--store PATH] [--json]", ordered[i+1], usage)
+						return
+					}
+					break
+				}
+			}
+		}
 		fmt.Fprintln(flags.Output(), "Usage: lazyskill [flags] [command [arguments]]")
-		fmt.Fprintln(flags.Output(), "Commands: list, show, import, install, create, edit, rename, delete, share, unshare, update, history, diff, checkout, restore, doctor, version")
+		fmt.Fprintln(flags.Output(), "Commands: list, show, import, install, create, edit, rename, delete, duplicate, share, unshare, update, history, diff, checkout, restore, doctor, version")
 		flags.PrintDefaults()
 	}
-	if err := flags.Parse(interspersed(flags, args)); err != nil {
+	if err := flags.Parse(ordered); err != nil {
 		return flagResult(err)
 	}
 	command := ""
@@ -103,7 +115,11 @@ func run(args []string, stdout, stderr io.Writer) error {
 	}
 	storage := store.New(path)
 	if command != "" {
-		return opts.run(command, parameters, home, project, storage, stdout, stderr)
+		err := opts.run(command, parameters, home, project, storage, stdout, stderr)
+		if errors.Is(err, store.ErrInvalidSkillName) {
+			return usageError{err}
+		}
+		return err
 	}
 	model := tui.New(home, project, storage)
 	_, err = tea.NewProgram(model, tea.WithAltScreen(), tea.WithMouseCellMotion(), tea.WithOutput(stdout)).Run()

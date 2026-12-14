@@ -20,10 +20,19 @@ type commandOptions struct {
 	name, ref, description, message, agent, scope string
 }
 
+var commandUsage = map[string]string{
+	"list": "", "show": "<key|path>", "edit": "<key|path>", "version": "",
+	"import": "<path> [--name KEY] [--keep-copy]", "install": "<url> [--name KEY] [--ref REF]",
+	"create": "<key> [--description TEXT]", "rename": "<old-key> <new-key>", "delete": "<key>", "duplicate": "<key> <new-key>",
+	"share": "<key> --agent ID|all [--scope global|project]", "unshare": "<key> --agent ID|all [--scope global|project]",
+	"update": "<key> [--message TEXT | --upstream]", "history": "<key>", "diff": "<key> [<from> [<to>]]",
+	"checkout": "<key> <commit>", "restore": "<key> <commit>", "doctor": "[--fix]",
+}
+
 func (o commandOptions) run(command string, args []string, home, project string, storage *store.Store, out, stderr io.Writer) error {
 	arity := map[string][2]int{
 		"list": {0, 0}, "show": {1, 1}, "import": {1, 1}, "install": {1, 1}, "create": {1, 1},
-		"edit": {1, 1}, "rename": {2, 2}, "delete": {1, 1}, "share": {1, 1}, "unshare": {1, 1},
+		"edit": {1, 1}, "rename": {2, 2}, "delete": {1, 1}, "duplicate": {2, 2}, "share": {1, 1}, "unshare": {1, 1},
 		"update": {1, 1}, "history": {1, 1}, "diff": {1, 3}, "checkout": {2, 2}, "restore": {2, 2}, "doctor": {0, 0},
 	}
 	limit, known := arity[command]
@@ -57,11 +66,16 @@ func (o commandOptions) run(command string, args []string, home, project string,
 		}
 		return printSkills(out, skills)
 	case "show", "edit":
-		skills, err := agents.Scan(home, project, storage.Path)
-		if err != nil {
-			return err
+		var skill agents.Skill
+		if filepath.IsAbs(name) || filepath.Base(name) != name {
+			skill, err = agents.ReadSkillPath(name)
+		} else {
+			var skills []agents.Skill
+			skills, err = agents.Scan(home, project, storage.Path)
+			if err == nil {
+				skill, err = findSkill(skills, name)
+			}
 		}
-		skill, err := findSkill(skills, name)
 		if err != nil {
 			return err
 		}
@@ -118,13 +132,33 @@ func (o commandOptions) run(command string, args []string, home, project string,
 		return writeText("path", path)
 	case "rename":
 		err = storage.RenameSkill(name, args[1], home, project)
+	case "duplicate":
+		path, err := storage.DuplicateSkill(name, args[1])
+		if err != nil {
+			return err
+		}
+		return writeText("path", path)
 	case "delete":
 		err = storage.DeleteSkill(name, home, project)
 	case "share", "unshare":
 		if o.agent == "" {
 			return usageError{errors.New("specify --agent ID or --agent all")}
 		}
-		err = storage.SetAgentLinks(name, o.agent, o.scope, home, project, command == "unshare")
+		if o.scope != agents.Global && o.scope != agents.Project {
+			return usageError{fmt.Errorf("invalid scope %q; choose global or project", o.scope)}
+		}
+		validAgent := o.agent == "all"
+		for _, agent := range agents.Supported {
+			validAgent = validAgent || agent.ID == o.agent
+		}
+		if !validAgent {
+			return usageError{fmt.Errorf("unknown agent %q", o.agent)}
+		}
+		results, linkErr := storage.SetAgentLinksResults(name, o.agent, o.scope, home, project, command == "unshare")
+		if o.json && o.agent == "all" && results != nil {
+			return errors.Join(linkErr, encode.Encode(results))
+		}
+		err = linkErr
 	case "update":
 		if o.upstream {
 			err = storage.UpdateFromUpstream(name)

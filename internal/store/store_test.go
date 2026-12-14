@@ -36,6 +36,51 @@ func gitRun(t *testing.T, s *Store, args ...string) string {
 	return strings.TrimSpace(out)
 }
 
+func TestSnapshotPreservesCRLFWithAttributes(t *testing.T) {
+	s := New(filepath.Join(t.TempDir(), "store"))
+	source := filepath.Join(t.TempDir(), "guide")
+	const manifest = "---\r\nname: guide\r\n---\r\n\r\nOriginal\r\n"
+	writeFile(t, filepath.Join(source, "SKILL.md"), manifest)
+	writeFile(t, filepath.Join(source, ".gitattributes"), "* text=auto\n")
+	if err := s.ImportSkill("guide", source, true); err != nil {
+		t.Fatal(err)
+	}
+	first := gitRun(t, s, "rev-parse", "HEAD")
+	assertContent(t, filepath.Join(source, "SKILL.md"), manifest)
+	writeFile(t, filepath.Join(s.Path, "guide", "SKILL.md"), "changed\n")
+	if err := s.UpdateSkill("guide", "change"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CheckoutVersion("guide", first); err != nil {
+		t.Fatal(err)
+	}
+	assertContent(t, filepath.Join(source, "SKILL.md"), manifest)
+}
+
+func TestUnshareRejectsRetargetedLink(t *testing.T) {
+	s := New(filepath.Join(t.TempDir(), "store"))
+	if _, err := s.CreateSkill("guide", ""); err != nil {
+		t.Fatal(err)
+	}
+	dir, other := t.TempDir(), t.TempDir()
+	if err := s.ShareToAgent("guide", dir); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "guide")
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(other, path); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UnshareFromAgent("guide", dir); err == nil {
+		t.Fatal("unshare accepted a foreign target")
+	}
+	if target, err := os.Readlink(path); err != nil || target != other {
+		t.Fatalf("foreign link was removed or altered: %q %v", target, err)
+	}
+}
+
 func TestEnsureInitAndEmptyHistory(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("HOME", root)

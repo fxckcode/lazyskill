@@ -14,7 +14,8 @@ import (
 )
 
 type Store struct {
-	Path string
+	Path     string
+	isolated bool
 }
 
 type Version struct {
@@ -40,7 +41,10 @@ func (s *Store) git(args ...string) (string, error) {
 }
 
 func (s *Store) gitContext(ctx context.Context, args ...string) (string, error) {
-	cmd := exec.CommandContext(ctx, "git", append([]string{"--literal-pathspecs", "-C", s.Path}, args...)...)
+	cmd := exec.CommandContext(ctx, "git", append([]string{"--literal-pathspecs", "-c", "core.autocrlf=false", "-c", "core.safecrlf=false", "-C", s.Path}, args...)...)
+	if s.isolated {
+		isolateGit(cmd)
+	}
 	out, err := cmd.Output()
 	if err != nil {
 		var exit *exec.ExitError
@@ -70,6 +74,20 @@ func (s *Store) ensureInit() error {
 	} else if err != nil {
 		return err
 	}
+	if err := s.snapshotAttributes(); err != nil {
+		return err
+	}
+	exclude := filepath.Join(s.Path, ".git", "info", "exclude")
+	data, err := os.ReadFile(exclude)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	const excludes = "/.lazyskill-links.json\n/.lazyskill-journal.json\n/.lazyskill-meta-*"
+	if !strings.Contains(string(data), excludes) {
+		if err := os.WriteFile(exclude, append(data, []byte("\n"+excludes+"\n")...), 0600); err != nil {
+			return err
+		}
+	}
 	for _, setting := range [][2]string{{"user.name", "lazyskill"}, {"user.email", "lazyskill@local"}} {
 		values, err := s.git("config", "--local", "--get", setting[0])
 		if err != nil {
@@ -92,11 +110,30 @@ func (s *Store) ensureInit() error {
 	return nil
 }
 
+func (s *Store) snapshotAttributes() error {
+	info := filepath.Join(s.Path, ".git", "info")
+	if err := os.MkdirAll(info, 0700); err != nil {
+		return err
+	}
+	path := filepath.Join(info, "attributes")
+	const rule = "* -text -crlf -filter -eol -ident -working-tree-encoding"
+	data, err := os.ReadFile(path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if strings.HasSuffix(strings.TrimSpace(string(data)), rule) {
+		return nil
+	}
+	return os.WriteFile(path, append(data, []byte("\n"+rule+"\n")...), 0600)
+}
+
+var ErrInvalidSkillName = errors.New("invalid skill name")
+
 func validateName(name string) error {
 	if !filepath.IsLocal(name) || filepath.Base(name) != name ||
-		name == "." || strings.TrimSpace(name) == "" || strings.EqualFold(name, ".git") ||
+		name == "." || strings.TrimSpace(name) == "" || strings.EqualFold(name, ".git") || strings.HasPrefix(strings.ToLower(name), ".lazyskill-") ||
 		strings.ContainsAny(name, "\\\x00") {
-		return fmt.Errorf("invalid skill name %q", name)
+		return fmt.Errorf("%w %q", ErrInvalidSkillName, name)
 	}
 	return nil
 }
@@ -212,31 +249,22 @@ func (s *Store) importSkill(name, sourcePath string, replaceWithSymlink, overwri
 		os.RemoveAll(tmp)
 		return err
 	}
+	head, err := s.git("rev-parse", "HEAD")
+	if err != nil {
+		return errors.Join(err, os.RemoveAll(tmp))
+	}
+	journal := mutationJournal{Head: head, Key: name, Stage: filepath.Base(tmp), WasExisting: hasDestination}
+	if err := s.writeMetadata(journalFile, journal); err != nil {
+		return errors.Join(err, os.RemoveAll(tmp))
+	}
+	rollback := func(cause error) error { return errors.Join(cause, s.recoverMutation()) }
 	if hasDestination {
 		if err := os.Rename(destination, backup); err != nil {
-			os.RemoveAll(tmp)
-			return err
+			return rollback(err)
 		}
 	}
 	if err := os.Rename(staged, destination); err != nil {
-		if hasDestination {
-			if restoreErr := os.Rename(backup, destination); restoreErr != nil {
-				return errors.Join(err, fmt.Errorf("restore previous skill from %s: %w", backup, restoreErr))
-			}
-		}
-		os.RemoveAll(tmp)
-		return err
-	}
-	rollback := func(cause error) error {
-		cleanup := os.RemoveAll(destination)
-		if hasDestination && cleanup == nil {
-			cleanup = os.Rename(backup, destination)
-		}
-		_, revert := s.git("reset", "HEAD", "--", name)
-		if cleanup == nil {
-			cleanup = os.RemoveAll(tmp)
-		}
-		return errors.Join(cause, cleanup, revert)
+		return rollback(err)
 	}
 	var finishSource func(bool) error
 	if replaceWithSymlink {
@@ -256,21 +284,26 @@ func (s *Store) importSkill(name, sourcePath string, replaceWithSymlink, overwri
 			defer scope.Close()
 			sourceRel = filepath.Base(sourcePath)
 		}
-		finishSource, err = stageSourceLink(scope, sourceRel, target)
+		finishSource, err = stageSourceLink(scope, sourceRel, target, func(stage string) error {
+			journal.SourceRoot, journal.Source, journal.SourceStage = scope.Name(), sourceRel, stage
+			return s.writeMetadata(journalFile, journal)
+		})
 		if err != nil {
 			return rollback(err)
 		}
 	}
 	if err := s.commitSkill(name, msg); err != nil {
-		if finishSource != nil {
-			err = errors.Join(err, finishSource(false))
-		}
 		return rollback(err)
 	}
 	if finishSource != nil {
-		err = finishSource(true)
+		if err = s.setLink(filepath.Join(scope.Name(), sourceRel), name); err != nil {
+			return err
+		}
+		if err = finishSource(true); err != nil {
+			return err
+		}
 	}
-	return errors.Join(err, os.RemoveAll(tmp))
+	return errors.Join(os.RemoveAll(tmp), s.clearJournal())
 }
 
 func containsPath(parent, child string) bool {
@@ -422,6 +455,9 @@ func (s *Store) share(skillName, targetDir string, boundary ...string) error {
 		}
 		return fmt.Errorf("cannot share skill: %s already exists and is not linked to %s", filepath.Join(targetDir, skillName), source)
 	}
+	if err := s.setLink(filepath.Join(root.Name(), target), skillName); err != nil {
+		return errors.Join(err, scopedRemoveLink(root, target))
+	}
 	return nil
 }
 
@@ -436,7 +472,15 @@ func (s *Store) unshare(skillName, targetDir string, boundary ...string) error {
 	if targetDir == "" {
 		return errors.New("missing agent skills directory")
 	}
-	root, target, err := agentPath(targetDir, skillName, false, boundary)
+	return s.unshareLink(skillName, skillName, targetDir, boundary...)
+}
+
+func (s *Store) UnshareInstallation(skillName, path, boundary string) error {
+	return s.lock(func() error { return s.unshareLink(skillName, filepath.Base(path), filepath.Dir(path), boundary) })
+}
+
+func (s *Store) unshareLink(skillName, leaf, targetDir string, boundary ...string) error {
+	root, target, err := agentPath(targetDir, leaf, false, boundary)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
@@ -454,7 +498,17 @@ func (s *Store) unshare(skillName, targetDir string, boundary ...string) error {
 	if info.Mode()&os.ModeSymlink == 0 {
 		return fmt.Errorf("cannot unshare skill: %s is not a symlink", target)
 	}
-	return scopedRemoveLink(root, target)
+	key, _, err := s.linkKey(root, target)
+	if err != nil {
+		return err
+	}
+	if key != skillName {
+		return fmt.Errorf("cannot unshare %s: link does not point to the managed skill %s", target, skillName)
+	}
+	if err := scopedRemoveLink(root, target); err != nil {
+		return err
+	}
+	return s.setLink(filepath.Join(root.Name(), target), "")
 }
 
 func (s *Store) UpdateSkill(skillName, message string) error {
@@ -483,18 +537,40 @@ func (s *Store) commitSkill(skillName, message string, others ...string) error {
 	if err != nil || status == "" {
 		return err
 	}
+	entries, err := s.git(append([]string{"ls-files", "--stage", "-z", "--"}, paths...)...)
+	if err != nil {
+		return err
+	}
+	for _, entry := range strings.Split(entries, "\x00") {
+		metadata, path, ok := strings.Cut(entry, "\t")
+		fields := strings.Fields(metadata)
+		if !ok || len(fields) != 3 || !strings.HasPrefix(fields[0], "100") {
+			continue
+		}
+		hash, err := s.git("hash-object", "--no-filters", "--", path)
+		if err != nil {
+			return err
+		}
+		if strings.TrimSpace(hash) != fields[1] {
+			return fmt.Errorf("snapshot does not preserve the bytes of %s", path)
+		}
+	}
 	_, err = s.git(append([]string{"commit", "--only", "-m", message, "--"}, paths...)...)
 	return err
 }
 
 func (s *Store) History(skillName string) ([]Version, error) {
+	return s.HistoryContext(context.Background(), skillName)
+}
+
+func (s *Store) HistoryContext(ctx context.Context, skillName string) ([]Version, error) {
 	if err := validateName(skillName); err != nil {
 		return nil, err
 	}
 	if ready, err := s.initialized(); err != nil || !ready {
 		return []Version{}, err
 	}
-	history, err := s.git("log", "-z", "--format=%H%x00%h%x00%aI%x00%B", "--", skillName)
+	history, err := s.gitContext(ctx, "log", "-z", "--format=%H%x00%h%x00%aI%x00%B", "--", skillName)
 	if err != nil {
 		return nil, err
 	}
@@ -519,25 +595,33 @@ func (s *Store) History(skillName string) ([]Version, error) {
 }
 
 func (s *Store) revision(hash string) (string, error) {
+	return s.revisionContext(context.Background(), hash)
+}
+
+func (s *Store) revisionContext(ctx context.Context, hash string) (string, error) {
 	if strings.TrimSpace(hash) == "" {
 		return "", errors.New("missing skill version")
 	}
-	revision, err := s.git("rev-parse", "--verify", "--end-of-options", hash+"^{commit}")
+	revision, err := s.gitContext(ctx, "rev-parse", "--verify", "--end-of-options", hash+"^{commit}")
 	return strings.TrimSpace(revision), err
 }
 
 func (s *Store) Diff(skillName, hash string) (string, error) {
+	return s.DiffContext(context.Background(), skillName, hash)
+}
+
+func (s *Store) DiffContext(ctx context.Context, skillName, hash string) (string, error) {
 	if err := validateName(skillName); err != nil {
 		return "", err
 	}
 	if ready, err := s.initialized(); err != nil || !ready {
 		return "", err
 	}
-	revision, err := s.revision(hash)
+	revision, err := s.revisionContext(ctx, hash)
 	if err != nil {
 		return "", err
 	}
-	return s.git("show", "--no-ext-diff", "--stat", "-p", revision, "--", skillName)
+	return s.gitContext(ctx, "show", "--no-ext-diff", "--stat", "-p", revision, "--", skillName)
 }
 
 func (s *Store) CheckoutVersion(skillName, hash string) error {
@@ -546,6 +630,12 @@ func (s *Store) CheckoutVersion(skillName, hash string) error {
 
 func (s *Store) checkoutVersion(skillName, hash string) error {
 	if err := validateName(skillName); err != nil {
+		return err
+	}
+	if ready, err := s.initialized(); err != nil || !ready {
+		return errors.Join(err, errors.New("store has no Git history"))
+	}
+	if err := s.snapshotAttributes(); err != nil {
 		return err
 	}
 	revision, err := s.revision(hash)

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 
@@ -36,6 +37,31 @@ var Supported = []Agent{
 }
 
 func (a Agent) SkillDir(homeDir, projectDir, scope string) string {
+	return a.skillDir(homeDir, projectDir, scope, runtime.GOOS, os.Getenv("APPDATA"))
+}
+
+func (a Agent) SkillBoundary(home, project, scope string) string {
+	if scope == Project {
+		return project
+	}
+	if a.ID == "devin" && runtime.GOOS == "windows" {
+		if path := os.Getenv("APPDATA"); filepath.IsAbs(path) && path != filepath.Join(home, "AppData", "Roaming") {
+			return path
+		}
+	}
+	return home
+}
+
+func (a Agent) skillDir(homeDir, projectDir, scope, goos, appData string) string {
+	if scope == Global && a.ID == "devin" && goos == "windows" {
+		if !filepath.IsAbs(appData) && homeDir != "" {
+			appData = filepath.Join(homeDir, "AppData", "Roaming")
+		}
+		if filepath.IsAbs(appData) {
+			return filepath.Join(appData, "devin", "skills")
+		}
+		return ""
+	}
 	switch {
 	case scope == Global && homeDir != "":
 		return filepath.Join(homeDir, a.GlobalPath)
@@ -265,9 +291,6 @@ func ScanContext(ctx context.Context, homeDir, projectDir, storeDir string) ([]S
 				continue
 			}
 			skill := storedByKey[linkedKey]
-			if candidates := storedByName[name]; skill == nil && len(candidates) == 1 {
-				skill = candidates[0]
-			}
 			if skill == nil {
 				key := localIdentity{name, string(content)}
 				skill = localSkills[key]
@@ -306,6 +329,31 @@ func ScanContext(ctx context.Context, homeDir, projectDir, storeDir string) ([]S
 	}
 	sort.SliceStable(result, func(i, j int) bool { return result[i].Name < result[j].Name })
 	return result, nil
+}
+
+func ReadSkillPath(path string) (Skill, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return Skill{}, err
+	}
+	info, err := os.Stat(abs)
+	if err != nil {
+		return Skill{}, err
+	}
+	file, fallback := abs, filepath.Base(abs)
+	if info.IsDir() {
+		file = filepath.Join(abs, "SKILL.md")
+	} else if strings.EqualFold(filepath.Ext(abs), ".md") && info.Mode().IsRegular() {
+		fallback = strings.TrimSuffix(fallback, filepath.Ext(fallback))
+	} else {
+		return Skill{}, fmt.Errorf("not a skill directory or Markdown file: %s", abs)
+	}
+	content, err := os.ReadFile(file)
+	if err != nil {
+		return Skill{}, err
+	}
+	name, description := metadata(content, fallback)
+	return Skill{Name: name, Description: description, Content: string(content), Installations: []Installation{{Path: abs}}}, nil
 }
 
 func metadata(content []byte, fallback string) (string, string) {

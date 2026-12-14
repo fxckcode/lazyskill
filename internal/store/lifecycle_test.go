@@ -7,6 +7,9 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
+
+	"github.com/gofrs/flock"
 )
 
 func TestReadOnlyOperationsDoNotInitializeStore(t *testing.T) {
@@ -128,6 +131,11 @@ func TestConcurrentCreatesAndLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	link := filepath.Join(project, ".cursor", "skills", "guide")
+	otherProject := t.TempDir()
+	if err := s.SetAgentLinks("guide", "cursor", "project", home, otherProject, false); err != nil {
+		t.Fatal(err)
+	}
+	otherLink := filepath.Join(otherProject, ".cursor", "skills", "guide")
 	writeFile(t, filepath.Join(path, "guide", "extra.txt"), "untracked")
 	if diff, err := s.WorkingDiff("guide"); err != nil || !strings.Contains(diff, "Untracked: guide/extra.txt") {
 		t.Fatalf("working diff = %q, %v", diff, err)
@@ -144,11 +152,17 @@ func TestConcurrentCreatesAndLifecycle(t *testing.T) {
 	if target, err := os.Readlink(link); err != nil || target != filepath.Join(path, "renamed") {
 		t.Fatalf("renamed link = %q, %v", target, err)
 	}
+	if content, err := os.ReadFile(filepath.Join(otherLink, "SKILL.md")); err != nil || !strings.Contains(string(content), "name: renamed") {
+		t.Fatalf("other project did not get renamed manifest: %q, %v", content, err)
+	}
 	if err := s.DeleteSkill("renamed", home, project); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Lstat(link); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("delete left agent link: %v", err)
+	}
+	if _, err := os.Lstat(otherLink); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("other project link survived deletion: %v", err)
 	}
 	if err := s.CheckoutVersion("renamed", "HEAD^"); err != nil {
 		t.Fatal(err)
@@ -172,6 +186,65 @@ func TestRestoreIgnoresEmptyDirectories(t *testing.T) {
 	}
 }
 
+func TestLockTimeoutAndRecovery(t *testing.T) {
+	s := New(filepath.Join(t.TempDir(), "store"))
+	if err := s.EnsureInit(); err != nil {
+		t.Fatal(err)
+	}
+	lock := flock.New(filepath.Join(s.Path, ".lazyskill.lock"))
+	if err := lock.Lock(); err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	start := time.Now()
+	if _, err := s.CreateSkill("waiting", ""); err == nil || !strings.Contains(err.Error(), "timed out") || time.Since(start) > 8*time.Second {
+		t.Fatalf("lock wait did not time out promptly: %v", err)
+	}
+	if err := lock.Unlock(); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(s.Path, "staged", "SKILL.md"), "interrupted")
+	writeFile(t, filepath.Join(s.Path, ".import-interrupted", "backup", "SKILL.md"), "original")
+	head := gitRun(t, s, "rev-parse", "HEAD")
+	if err := s.writeMetadata(journalFile, mutationJournal{Head: head, Key: "staged", WasExisting: true, Stage: ".import-interrupted"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CreateSkill("fresh", ""); err != nil {
+		t.Fatal(err)
+	}
+	assertContent(t, filepath.Join(s.Path, "staged", "SKILL.md"), "original")
+	for _, path := range []string{journalFile, ".import-interrupted"} {
+		if _, err := os.Stat(filepath.Join(s.Path, path)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("recovery left behind %s: %v", path, err)
+		}
+	}
+}
+
+func TestRejectUpstreamSubmoduleBeforeCreatingSkill(t *testing.T) {
+	upstream := New(filepath.Join(t.TempDir(), "upstream"))
+	if err := upstream.EnsureInit(); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(upstream.Path, "SKILL.md"), "manifest")
+	gitRun(t, upstream, "add", "SKILL.md")
+	gitRun(t, upstream, "commit", "-m", "manifest")
+	s := New(filepath.Join(t.TempDir(), "store"))
+	t.Setenv("GIT_CONFIG_COUNT", "1")
+	t.Setenv("GIT_CONFIG_KEY_0", "protocol.file.allow")
+	t.Setenv("GIT_CONFIG_VALUE_0", "never")
+	if err := s.InstallFromGit(upstream.Path, "", "safe"); err != nil {
+		t.Fatalf("install inherited Git config: %v", err)
+	}
+	gitRun(t, upstream, "update-index", "--add", "--cacheinfo", "160000,"+gitRun(t, upstream, "rev-parse", "HEAD")+",dependency")
+	gitRun(t, upstream, "commit", "-m", "gitlink")
+	if err := s.InstallFromGit(upstream.Path, "", "rejected"); err == nil || !strings.Contains(err.Error(), "submodules") {
+		t.Fatalf("gitlink was not rejected: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(s.Path, "rejected")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("rejected repository mutated the store: %v", err)
+	}
+}
+
 func TestDoctorRepairsOnlyBrokenManagedLinks(t *testing.T) {
 	s := New(filepath.Join(t.TempDir(), "store"))
 	if err := s.EnsureInit(); err != nil {
@@ -185,16 +258,24 @@ func TestDoctorRepairsOnlyBrokenManagedLinks(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name, target := range map[string]string{
-		"managed": filepath.Join(alias, "missing", "SKILL.md"),
-		"nested":  filepath.Join(alias, "other", "nested", "SKILL.md"),
-		"loop":    "loop",
+		"managed":  filepath.Join(alias, "missing", "SKILL.md"),
+		"nested":   filepath.Join(alias, "other", "nested", "SKILL.md"),
+		"loop":     "loop",
+		"handmade": filepath.Join(alias, "missing", "SKILL.md"),
 	} {
 		if err := os.Symlink(target, filepath.Join(dir, name)); err != nil {
 			t.Fatal(err)
 		}
 	}
+	canonical, err := resolvedAbs(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.setLink(filepath.Join(canonical, "managed"), "missing"); err != nil {
+		t.Fatal(err)
+	}
 	issues, err := s.Doctor(home, project)
-	if err != nil || len(issues) != 3 || issues[0].Kind != "broken" || issues[1].Kind != "broken" || issues[2].Kind != "broken" {
+	if err != nil || len(issues) != 4 || issues[0].Kind != "broken" || issues[1].Kind != "broken" || issues[2].Kind != "broken" || issues[3].Kind != "broken" {
 		t.Fatalf("doctor = %+v, %v", issues, err)
 	}
 	fixed, err := s.Repair(home, project)
@@ -205,6 +286,9 @@ func TestDoctorRepairsOnlyBrokenManagedLinks(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := os.Readlink(filepath.Join(dir, "nested")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Readlink(filepath.Join(dir, "handmade")); err != nil {
 		t.Fatal(err)
 	}
 	assertContent(t, filepath.Join(dir, "valid.md"), "# Valid")

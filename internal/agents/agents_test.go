@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"testing"
 )
 
@@ -39,6 +40,7 @@ func linkTestSkill(t *testing.T, target, path string) {
 
 func TestScanAgentPaths(t *testing.T) {
 	home, project := t.TempDir(), t.TempDir()
+	t.Setenv("APPDATA", "")
 	want := []Agent{
 		{"claude", "Claude Code", ".claude/skills", ".claude/skills"},
 		{"codex", "Codex", ".agents/skills", ".agents/skills"},
@@ -49,6 +51,9 @@ func TestScanAgentPaths(t *testing.T) {
 		{"agents", ".agents", ".agents/skills", ".agents/skills"},
 		{"antigravity", "Antigravity", ".gemini/config/skills", ".agents/skills"},
 		{"pi", "Pi", ".pi/agent/skills", ".pi/skills"},
+	}
+	if runtime.GOOS == "windows" {
+		want[5].GlobalPath = "AppData/Roaming/devin/skills"
 	}
 	for _, agent := range want {
 		writeTestSkill(t, filepath.Join(home, agent.GlobalPath, "everywhere", "SKILL.md"), "# Everywhere")
@@ -70,6 +75,22 @@ func TestScanAgentPaths(t *testing.T) {
 	}
 }
 
+func TestWindowsDevinAppData(t *testing.T) {
+	home, roaming := t.TempDir(), t.TempDir()
+	for _, agent := range Supported {
+		if agent.ID == "devin" {
+			if got := agent.skillDir(home, "", Global, "windows", roaming); got != filepath.Join(roaming, "devin", "skills") {
+				t.Fatalf("APPDATA path: %q", got)
+			}
+			if got := agent.skillDir(home, "", Global, "windows", ""); got != filepath.Join(home, "AppData", "Roaming", "devin", "skills") {
+				t.Fatalf("fallback path: %q", got)
+			}
+			return
+		}
+	}
+	t.Fatal("Devin agent is missing")
+}
+
 func TestScanStoreAndSymlinks(t *testing.T) {
 	root := t.TempDir()
 	home, project, store := filepath.Join(root, "home"), filepath.Join(root, "project"), filepath.Join(root, "store")
@@ -80,7 +101,8 @@ func TestScanStoreAndSymlinks(t *testing.T) {
 	writeTestSkill(t, filepath.Join(home, ".claude/skills", "ignored.txt"), "# Ignore me")
 	writeTestSkill(t, filepath.Join(home, ".claude/skills", "invalid", "README.md"), "# Ignore me")
 	writeTestSkill(t, filepath.Join(project, ".claude/skills", "shared.md"), "# Independent copy")
-	linkTestSkill(t, filepath.Join(store, "missing"), filepath.Join(home, ".config/devin/skills", "broken"))
+	t.Setenv("APPDATA", filepath.Join(root, "roaming"))
+	linkTestSkill(t, filepath.Join(store, "missing"), filepath.Join(Supported[5].SkillDir(home, project, Global), "broken"))
 	linkTestSkill(t, filepath.Join(store+"-elsewhere", "outside.MD"), filepath.Join(home, ".pi/agent/skills", "outside.MD"))
 	linkTestSkill(t, store, filepath.Join(root, "store-alias"))
 	linkTestSkill(t, "../../../store-alias/different-dir", filepath.Join(home, ".claude/skills", "shared-link"))
@@ -88,10 +110,10 @@ func TestScanStoreAndSymlinks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(skills) != 4 {
-		t.Fatalf("expected outside, shared and store-only, got %+v", skills)
+	if len(skills) != 5 {
+		t.Fatalf("expected broken, outside, two shared copies and store-only, got %+v", skills)
 	}
-	broken, outside, shared, only := skills[0], skills[1], skills[2], skills[3]
+	broken, outside, shared, independent, only := skills[0], skills[1], skills[2], skills[3], skills[4]
 	if broken.Name != "broken" || len(broken.Installations) != 1 || !broken.Installations[0].Broken {
 		t.Fatalf("broken installation was not reported: %+v", broken)
 	}
@@ -101,10 +123,13 @@ func TestScanStoreAndSymlinks(t *testing.T) {
 	}
 	if shared.Name != "shared" || shared.Description != "hello world" || shared.Content != body ||
 		!shared.InStore || shared.StorePath != filepath.Join(root, "store-alias", "different-dir") ||
-		len(shared.Installations) != 2 || !shared.Installations[0].PointsToStore ||
-		shared.Installations[0].SymlinkTarget != filepath.FromSlash("../../../store-alias/different-dir") ||
-		shared.Installations[1].IsSymlink {
+		len(shared.Installations) != 1 || !shared.Installations[0].PointsToStore ||
+		shared.Installations[0].SymlinkTarget != filepath.FromSlash("../../../store-alias/different-dir") {
 		t.Fatalf("unexpected shared skill: %+v", shared)
+	}
+	if independent.InStore || independent.Name != "shared" || independent.Content != "# Independent copy" ||
+		len(independent.Installations) != 1 || independent.Installations[0].IsSymlink {
+		t.Fatalf("unexpected independent copy: %+v", independent)
 	}
 	if only.Name != "store-only" || !only.InStore || len(only.Installations) != 0 {
 		t.Fatalf("unexpected store-only skill: %+v", only)
@@ -122,7 +147,8 @@ func TestScanKeepsStoredSkillsWithMatchingNamesSeparate(t *testing.T) {
 	secondLink := filepath.Join(project, ".pi/skills", "second-alias.md")
 	linkTestSkill(t, first, firstLink)
 	linkTestSkill(t, filepath.Join(second, "SKILL.md"), secondLink)
-	writeTestSkill(t, filepath.Join(home, ".config/devin/skills", "shared.md"), "---\nname: shared\n---\n# Independent")
+	t.Setenv("APPDATA", filepath.Join(home, "roaming"))
+	writeTestSkill(t, filepath.Join(Supported[5].SkillDir(home, project, Global), "shared.md"), "---\nname: shared\n---\n# Independent")
 
 	skills, err := Scan(home, project, store)
 	if err != nil || len(skills) != 3 {

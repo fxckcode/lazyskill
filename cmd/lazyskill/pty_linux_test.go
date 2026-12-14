@@ -37,7 +37,7 @@ func TestTUIRealPTY(t *testing.T) {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, script, "-q", "-e", "-E", "never", "-c",
 		`stty raw -echo rows 26 cols 100; exec "$LAZYSKILL_PTY_EXE" -test.run '^TestPTYChild$'`, "/dev/null")
-	cmd.Env = append(os.Environ(), "TERM=xterm-256color", "HOME="+root, "LAZYSKILL_PTY_CHILD=1",
+	cmd.Env = append(os.Environ(), "TERM=screen-256color", "HOME="+root, "LAZYSKILL_PTY_CHILD=1",
 		"LAZYSKILL_PTY_EXE="+exe, "LAZYSKILL_PTY_DIR="+root, "LAZYSKILL_PTY_STORE="+path)
 	input, err := cmd.StdinPipe()
 	if err != nil {
@@ -96,18 +96,14 @@ func TestTUIRealPTY(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	waitFor("No skills found")
+	waitFor("Ready ·")
 	send("n")
 	waitFor("New skill")
-	for _, key := range "guide" {
-		send(string(key))
-	}
-	send("\r")
+	send("guide\r")
 	waitFor("Created guide")
 	if _, err := os.Stat(filepath.Join(path, "guide", "SKILL.md")); err != nil {
 		t.Fatal(err)
 	}
-	send("4")
 	send("q")
-	input.Close()
+	waitFor("\x1b[?1049l")
 }

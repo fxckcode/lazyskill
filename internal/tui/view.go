@@ -32,6 +32,7 @@ var helpText = strings.Join([]string{
 	"i                     Import and link the selected skill",
 	"I / U                 Install from Git / update from upstream",
 	"n / R / x             Create / rename / delete a stored skill",
+	"y / z                 Duplicate / restore a deleted skill",
 	"e                     Edit the skill in your editor",
 	"D                     Doctor and repair broken store links",
 	"u                     Save changes as a Git version",
@@ -119,6 +120,9 @@ func (m *Model) View() string {
 	if m.loading && m.busy == "" {
 		status = "Scanning skills… · Esc cancel"
 	}
+	if (m.reading || m.checking) && m.busy == "" && !m.failed {
+		status = "Reading store… · Esc cancel"
+	}
 	if m.busy != "" && m.status != operationInProgress {
 		status = m.busy + "…"
 	}
@@ -149,7 +153,9 @@ func box(title string, lines []string, width, height int, active bool) string {
 func (m *Model) skillRows(width, height int) []string {
 	if len(m.matches) == 0 {
 		hint := "No skills found"
-		if m.query != "" {
+		if m.loading && len(m.skills) == 0 {
+			hint = "Loading skills…"
+		} else if m.query != "" {
 			hint = "No matching skills"
 		}
 		return []string{faint.Render(clip(hint, width))}

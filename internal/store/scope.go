@@ -75,12 +75,15 @@ func agentPath(dir, name string, create bool, boundary []string) (*os.Root, stri
 	return root, name, err
 }
 
-func stageSourceLink(root *os.Root, source, destination string) (func(bool) error, error) {
+func stageSourceLink(root *os.Root, source, destination string, record func(string) error) (func(bool) error, error) {
 	var suffix [16]byte
 	if _, err := rand.Read(suffix[:]); err != nil {
 		return nil, err
 	}
 	tmp := filepath.Join(filepath.Dir(source), ".lazyskill-"+hex.EncodeToString(suffix[:]))
+	if err := record(tmp); err != nil {
+		return nil, err
+	}
 	if err := root.Mkdir(tmp, 0700); err != nil {
 		return nil, err
 	}

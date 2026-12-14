@@ -43,6 +43,7 @@ never initialize a Git store.
 | `install <git-url> [--name <key>] [--ref <branch/tag/commit>]` | Install a Git repository with a root `SKILL.md`; a commit or tag pins the install |
 | `create <key> [--description <text>]`, `edit <skill-or-path>` | Create a starter skill or open the file in `$VISUAL` / `$EDITOR` |
 | `rename <key> <new-key>`, `delete <key>` | Move or remove a skill and update or remove its managed agent links |
+| `duplicate <key> <new-key>` | Copy a stored skill under a new manifest name and save its initial snapshot |
 | `share <key> --agent <id\|all> [--scope global\|project]` | Link a skill to one agent or all agents |
 | `unshare <key> --agent <id\|all> [--scope global\|project]` | Remove managed links without removing local copies |
 | `update <key> [--message <text>]`, `update <key> --upstream` | Save a local snapshot or merge a Git update without touching the store on a conflict |
@@ -85,6 +86,7 @@ to the directory you launch from or set with `--dir`.
 | `i` | Import the selected skill and link its source installation |
 | `I` / `U` | Install from Git / update from the selected skill’s upstream |
 | `n` / `e` / `R` / `x` | Create, edit, rename, or delete a skill |
+| `y` / `z` | Duplicate the selected skill or restore a deleted skill |
 | `g` | Switch between global and project sharing scope |
 | Space / `s` | Share or unshare the selected agent in the Agents pane |
 | `S` | Batch share or unshare in the active scope |

@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -17,17 +18,21 @@ type DoctorIssue struct {
 }
 
 func (s *Store) Doctor(home, project string) ([]DoctorIssue, error) {
+	return s.DoctorContext(context.Background(), home, project)
+}
+
+func (s *Store) DoctorContext(ctx context.Context, home, project string) ([]DoctorIssue, error) {
 	issues := []DoctorIssue{}
 	ready, err := s.initialized()
 	if err != nil {
 		return nil, err
 	}
 	if ready {
-		if _, err := s.git("fsck", "--connectivity-only", "--no-dangling"); err != nil {
+		if _, err := s.gitContext(ctx, "fsck", "--connectivity-only", "--no-dangling"); err != nil {
 			issues = append(issues, DoctorIssue{Kind: "store", Path: s.Path, Detail: err.Error()})
 		}
 	}
-	skills, err := agents.Scan(home, project, s.Path)
+	skills, err := agents.ScanContext(ctx, home, project, s.Path)
 	if err != nil {
 		return nil, err
 	}
@@ -64,7 +69,7 @@ func (s *Store) Repair(home, project string) (fixed []DoctorIssue, err error) {
 		if err != nil {
 			return err
 		}
-		storePath, err := resolvedAbs(s.Path)
+		registry, err := s.readLinks()
 		if err != nil {
 			return err
 		}
@@ -72,15 +77,20 @@ func (s *Store) Repair(home, project string) (fixed []DoctorIssue, err error) {
 			if issue.Kind != "broken" {
 				continue
 			}
-			boundary := home
-			if issue.Scope == agents.Project {
-				boundary = project
+			parent, err := resolvedAbs(filepath.Dir(issue.Path))
+			if err != nil {
+				continue
 			}
-			root, path, err := scopedPath(boundary, issue.Path)
+			full := filepath.Join(parent, filepath.Base(issue.Path))
+			key, owned := registry[full]
+			if !owned {
+				continue
+			}
+			root, path, err := registeredPath(full)
 			if err != nil {
 				return err
 			}
-			target, err := root.Readlink(path)
+			actualKey, _, err := s.linkKey(root, path)
 			if errors.Is(err, os.ErrNotExist) {
 				root.Close()
 				continue
@@ -89,12 +99,13 @@ func (s *Store) Repair(home, project string) (fixed []DoctorIssue, err error) {
 				root.Close()
 				continue
 			}
-			if !filepath.IsAbs(target) {
-				target = filepath.Join(root.Name(), filepath.Dir(path), target)
-			}
 			_, stateErr := os.Stat(filepath.Join(root.Name(), path))
-			if agents.StoreKeyForTarget(storePath, target) != "" && errors.Is(stateErr, os.ErrNotExist) {
+			if actualKey == key && errors.Is(stateErr, os.ErrNotExist) {
 				if err = scopedRemoveLink(root, path); err != nil {
+					root.Close()
+					return err
+				}
+				if err := s.setLink(full, ""); err != nil {
 					root.Close()
 					return err
 				}
