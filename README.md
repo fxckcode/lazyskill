@@ -49,7 +49,7 @@ never initialize a Git store.
 | `update <key> [--message <text>]`, `update <key> --upstream` | Save a local snapshot or merge a Git update without touching the store on a conflict |
 | `history <key>`, `diff <key> [<from> [<to>]]` | Show versions, working changes, a commit patch, or a diff between two versions |
 | `restore <key> <commit>` / `checkout <key> <commit>` | Restore a saved snapshot with a new commit; works after a delete |
-| `doctor [--fix]` | Check store and installation health. With `--fix`, recover interrupted operations, restore a corrupt registry from its last-known-good snapshot if available, and remove only owned broken links. |
+| `doctor [--fix]` | Check store and installation health. With `--fix`, recover interrupted operations, repair a corrupt or missing registry using its last-known-good snapshot if available, and remove only owned broken links. |
 | `version` | Print the build version |
 
 The default store is `~/.local/share/lazyskill/store`. To start, select a skill
@@ -58,7 +58,8 @@ project scope with `g`, and press Space to share. Edit the stored skill or any
 linked copy and press `u` to save a version. Restore is blocked while the skill
 has unsaved changes.
 
-If no valid snapshot exists, `doctor --fix` marks the registry incomplete.
+When `doctor --fix` restores or rebuilds the registry, it marks it incomplete:
+even a valid snapshot may be missing newer links.
 Lazyskill cannot verify projects it does not know about. Before clearing
 `"incomplete":true`, close Lazyskill, verify managed symlinks in **all**
 projects and global agent directories, and rebuild both

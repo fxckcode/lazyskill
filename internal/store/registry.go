@@ -17,6 +17,7 @@ const registryBackup = registryFile + ".bak"
 const registrySnapshot = registryFile + ".lkg"
 
 var errCorruptRegistry = errors.New("corrupt link registry")
+var errMissingRegistry = errors.New("link registry is missing but a snapshot exists; recovery required")
 var ErrIncompleteRegistry = errors.New("link registry is incomplete; links in other projects may become dangling")
 
 type linkRegistry struct {
@@ -27,7 +28,15 @@ type linkRegistry struct {
 func (s *Store) readLinks() (linkRegistry, error) {
 	registry, err := readRegistry(filepath.Join(s.Path, registryFile))
 	if errors.Is(err, os.ErrNotExist) {
-		return linkRegistry{links: make(map[string]string)}, nil
+		_, snapshotErr := os.Lstat(filepath.Join(s.Path, registrySnapshot))
+		switch {
+		case snapshotErr == nil:
+			return linkRegistry{}, errMissingRegistry
+		case errors.Is(snapshotErr, os.ErrNotExist):
+			return linkRegistry{links: make(map[string]string)}, nil
+		default:
+			return linkRegistry{}, snapshotErr
+		}
 	}
 	return registry, err
 }
@@ -65,32 +74,36 @@ func readRegistry(path string) (linkRegistry, error) {
 	return registry, nil
 }
 
-func (s *Store) repairCorruptRegistry() (string, error) {
+func (s *Store) repairRegistry(primaryMissing bool) (string, error) {
 	registry, err := readRegistry(filepath.Join(s.Path, registrySnapshot))
 	restored := err == nil
 	if errors.Is(err, os.ErrNotExist) || errors.Is(err, errCorruptRegistry) {
-		registry = linkRegistry{incomplete: true}
+		registry = linkRegistry{}
 	} else if err != nil {
 		return "", err
 	}
-	data, err := os.ReadFile(filepath.Join(s.Path, registryFile))
-	if err != nil {
-		return "", err
-	}
-	if err := s.backupCorruptRegistry(data); err != nil {
-		return "", err
+	registry.incomplete = true
+	if !primaryMissing {
+		data, err := os.ReadFile(filepath.Join(s.Path, registryFile))
+		if err != nil {
+			return "", err
+		}
+		if err := s.backupCorruptRegistry(data); err != nil {
+			return "", err
+		}
 	}
 	if err := s.saveRegistry(registry); err != nil {
 		return "", err
 	}
-	detail := "Reset corrupt registry without a valid snapshot"
+	detail := "Rebuilt an empty registry without a valid snapshot"
 	if restored {
 		detail = "Restored registry from " + registrySnapshot
 	}
-	if registry.incomplete {
-		detail += "; registry is incomplete"
+	detail += "; registry is incomplete"
+	if !primaryMissing {
+		detail += "; original saved to " + registryBackup
 	}
-	return detail + "; original saved to " + registryBackup, nil
+	return detail, nil
 }
 
 func (s *Store) backupCorruptRegistry(data []byte) error {
@@ -122,10 +135,7 @@ func (s *Store) saveRegistry(registry linkRegistry) error {
 	if err := s.writeMetadata(registrySnapshot, entries); err != nil {
 		return err
 	}
-	if err := s.writeMetadata(registryFile, entries); err != nil {
-		return errors.Join(err, os.Remove(filepath.Join(s.Path, registrySnapshot)))
-	}
-	return nil
+	return s.writeMetadata(registryFile, entries)
 }
 
 func (s *Store) excludeMetadata() error {

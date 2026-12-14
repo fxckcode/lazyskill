@@ -97,11 +97,11 @@ func TestListReportsStoreMetadataWithoutChangingJSON(t *testing.T) {
 	}
 }
 
-func TestDoctorCorruptRegistryAcrossProjects(t *testing.T) {
+func TestDoctorRegistryRecoveryAcrossProjects(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("USERPROFILE", t.TempDir())
-	for _, snapshot := range []string{"valid", "missing", "corrupt"} {
-		t.Run(snapshot, func(t *testing.T) {
+	for _, scenario := range []string{"valid", "stale", "missing snapshot", "corrupt snapshot", "missing primary"} {
+		t.Run(scenario, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "store")
 			projectA, projectB := t.TempDir(), t.TempDir()
 			command := func(project string, args ...string) error {
@@ -125,36 +125,70 @@ func TestDoctorCorruptRegistryAcrossProjects(t *testing.T) {
 				t.Fatalf("snapshot does not match saved registry: %s, %v", data, err)
 			}
 			const corrupt = "{broken"
-			if err := os.WriteFile(registry, []byte(corrupt), 0600); err != nil {
+			var lateManifest string
+			if scenario == "stale" {
+				lateProject := t.TempDir()
+				mustRun(lateProject, "share", "guide", "--agent", "cursor", "--scope", "project")
+				lateManifest = filepath.Join(lateProject, ".cursor", "skills", "guide", "SKILL.md")
+				if err := os.WriteFile(lkg, original, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if scenario == "missing primary" {
+				if err := os.Remove(registry); err != nil {
+					t.Fatal(err)
+				}
+				if err := command(projectA, "rename", "guide", "renamed", "--force"); err == nil || !strings.Contains(err.Error(), "recovery required") {
+					t.Fatalf("write with missing primary should require recovery: %v", err)
+				}
+				for _, subcommand := range []string{"doctor", "list"} {
+					var out, stderr bytes.Buffer
+					if err := run([]string{subcommand, "--dir", projectA, "--store", path}, &out, &stderr); err != nil {
+						t.Fatal(err)
+					}
+					if !strings.Contains(out.String()+stderr.String(), "recovery required") {
+						t.Fatalf("%s did not report missing primary: stdout=%q stderr=%q", subcommand, &out, &stderr)
+					}
+				}
+				if _, err := os.Stat(registry); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("registry recreated before repair: %v", err)
+				}
+			} else if err := os.WriteFile(registry, []byte(corrupt), 0600); err != nil {
 				t.Fatal(err)
 			}
-			switch snapshot {
-			case "missing":
+			switch scenario {
+			case "missing snapshot":
 				if err := os.Remove(lkg); err != nil {
 					t.Fatal(err)
 				}
-			case "corrupt":
+			case "corrupt snapshot":
 				if err := os.WriteFile(lkg, []byte("{\"incomplete\":null}"), 0600); err != nil {
 					t.Fatal(err)
 				}
 			}
 			mustRun(projectA, "doctor", "--fix")
-			if data, err := os.ReadFile(registry + ".bak"); err != nil || string(data) != corrupt {
+			if data, err := os.ReadFile(registry + ".bak"); scenario == "missing primary" {
+				if !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("unexpected backup for missing primary: %q, %v", data, err)
+				}
+			} else if err != nil || string(data) != corrupt {
 				t.Fatalf("corrupt registry backup = %q, %v", data, err)
 			}
 			link := filepath.Join(projectB, ".cursor", "skills", "guide")
-			if snapshot == "valid" {
-				if data, err := os.ReadFile(registry); err != nil || !bytes.Equal(data, original) {
-					t.Fatalf("registry did not restore B's link: %s, %v", data, err)
+			restored := scenario != "missing snapshot" && scenario != "corrupt snapshot"
+			if restored {
+				var expected map[string]any
+				if err := json.Unmarshal(original, &expected); err != nil {
+					t.Fatal(err)
 				}
-				mustRun(projectA, "rename", "guide", "renamed")
-				if data, err := os.ReadFile(filepath.Join(link, "SKILL.md")); err != nil || !strings.Contains(string(data), "name: renamed") {
-					t.Fatalf("B's link did not follow rename: %q, %v", data, err)
+				expected["incomplete"] = true
+				data, err := json.Marshal(expected)
+				if err != nil {
+					t.Fatal(err)
 				}
-				if data, err := os.ReadFile(lkg); err != nil || !strings.Contains(string(data), `:"renamed"`) {
-					t.Fatalf("snapshot did not follow rename: %s, %v", data, err)
+				if live, err := os.ReadFile(registry); err != nil || !bytes.Equal(bytes.TrimSpace(live), data) {
+					t.Fatalf("registry did not restore B's link as incomplete: %s, %v", live, err)
 				}
-				return
 			}
 			for _, args := range [][]string{{"rename", "guide", "renamed"}, {"delete", "guide"}} {
 				if err := command(projectA, args...); err == nil || !strings.Contains(err.Error(), "link registry is incomplete") || !strings.Contains(err.Error(), "--force") {
@@ -164,7 +198,20 @@ func TestDoctorCorruptRegistryAcrossProjects(t *testing.T) {
 			if _, err := os.Stat(filepath.Join(link, "SKILL.md")); err != nil {
 				t.Fatalf("refused operations broke B's link: %v", err)
 			}
+			if lateManifest != "" {
+				if _, err := os.Stat(lateManifest); err != nil {
+					t.Fatalf("refused operations broke the unrecorded late link: %v", err)
+				}
+			}
 			mustRun(projectA, "rename", "guide", "renamed", "--force")
+			if restored {
+				if data, err := os.ReadFile(filepath.Join(link, "SKILL.md")); err != nil || !strings.Contains(string(data), "name: renamed") {
+					t.Fatalf("B's restored link did not follow forced rename: %q, %v", data, err)
+				}
+				if data, err := os.ReadFile(lkg); err != nil || !strings.Contains(string(data), `:"renamed"`) {
+					t.Fatalf("snapshot did not follow rename: %s, %v", data, err)
+				}
+			}
 			if err := command(projectA, "delete", "renamed"); err == nil || !strings.Contains(err.Error(), "link registry is incomplete") {
 				t.Fatalf("forced rename lost the incomplete guard: %v", err)
 			}

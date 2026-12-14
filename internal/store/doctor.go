@@ -84,8 +84,8 @@ func (s *Store) DoctorContext(ctx context.Context, home, project string) ([]Doct
 func (s *Store) Repair(home, project string) (fixed []DoctorIssue, err error) {
 	fixed = []DoctorIssue{}
 	err = s.withLock(func() error {
-		if _, err := s.readLinks(); errors.Is(err, errCorruptRegistry) {
-			detail, err := s.repairCorruptRegistry()
+		if _, err := s.readLinks(); errors.Is(err, errCorruptRegistry) || errors.Is(err, errMissingRegistry) {
+			detail, err := s.repairRegistry(errors.Is(err, errMissingRegistry))
 			if err != nil {
 				return err
 			}
