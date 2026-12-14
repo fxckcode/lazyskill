@@ -78,29 +78,40 @@ func (m *Model) View() string {
 	if m.dialog != nil {
 		d := m.dialog
 		width := min(m.width-4, 76)
-		lines := wrap(d.detail, width-4)
+		maxRows := max(1, m.height-5)
+		var lines []string
 		if len(d.options) > 0 {
-			lines = append(lines, "")
+			detailLines := wrap(d.detail, width-4)
+			optLines := make([]string, 0, len(d.options)+3)
+			optLines = append(optLines, "")
 			for i, o := range d.options {
 				row := fmt.Sprintf("  %d. %s", i+1, o.label)
 				if i == d.selected {
 					row = selection.Render(fmt.Sprintf("› %d. %s", i+1, o.label))
 				}
-				lines = append(lines, row)
+				optLines = append(optLines, clip(row, width-4))
 			}
-			lines = append(lines, "", "j/k move · Enter select · 1-9 quick pick · Esc cancel")
-		} else if d.submit != nil && !d.confirm {
-			lines = append(lines, clip("> "+inline(d.text)+"▏", width-4), "", "Enter confirm · Esc cancel · Ctrl+U clear")
+			optLines = append(optLines, "", clip("j/k move · J/K scroll · Enter select · 1-9 pick · Esc cancel", width-4))
+			if len(detailLines)+len(optLines) > maxRows {
+				detailRows := max(1, maxRows-len(optLines))
+				start := max(0, min(d.offset, max(0, len(detailLines)-detailRows)))
+				lines = append(append([]string{}, detailLines[start:min(len(detailLines), start+detailRows)]...), optLines...)
+			} else {
+				lines = append(detailLines, optLines...)
+			}
+		} else {
+			lines = wrap(d.detail, width-4)
+			if d.submit != nil && !d.confirm {
+				lines = append(lines, clip("> "+inline(d.text)+"▏", width-4), "", "Enter confirm · Esc cancel · Ctrl+U clear")
+			}
+			if d.submit == nil {
+				lines = append(lines, "", "j/k or Page Up/Down · Esc close")
+			}
+			start := min(d.offset, max(0, len(lines)-min(len(lines), maxRows)))
+			lines = lines[start:]
 		}
-		if d.submit == nil && len(d.options) == 0 {
-			lines = append(lines, "", "j/k or Page Up/Down · Esc close")
-		}
-		rows := min(len(lines), m.height-5)
-		start := min(d.offset, max(0, len(lines)-rows))
-		if len(d.options) > 0 && len(lines) > rows {
-			start = max(0, len(lines)-rows)
-		}
-		overlay := box(inline(d.title), lines[start:], width, rows+3, true)
+		rows := min(len(lines), maxRows)
+		overlay := box(inline(d.title), lines, width, rows+3, true)
 		return lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center, overlay)
 	}
 
@@ -326,9 +337,21 @@ func (m *Model) previewLines() []string {
 			case !m.upstream.HasSource:
 				lines = append(lines, "Source: local only (no Git upstream)")
 			case m.upstream.Pinned:
-				lines = append(lines, fmt.Sprintf("Source: Git %s (pinned to %s · %s — will not auto-update)", source.URL, ref, shortCommit(source.Commit)))
+				pinLabel := ref + " · " + shortCommit(source.Commit)
+				if strings.HasPrefix(source.Commit, ref) {
+					pinLabel = shortCommit(source.Commit)
+				}
+				lines = append(lines,
+					fmt.Sprintf("Source: Git (%s · pinned)", pinLabel),
+					"  "+source.URL,
+					"  Pinned install (will not auto-update)",
+				)
 			default:
-				lines = append(lines, fmt.Sprintf("Source: Git %s (ref %s · %s — press U to update from source)", source.URL, ref, shortCommit(source.Commit)))
+				lines = append(lines,
+					fmt.Sprintf("Source: Git (%s · %s)", ref, shortCommit(source.Commit)),
+					"  "+source.URL,
+					"  Press U to update from source",
+				)
 			}
 		}
 	} else {
@@ -381,6 +404,18 @@ func (m *Model) helpRows() int { return max(1, min(17, m.height-5)) }
 
 func (m *Model) helpLimit() int {
 	return max(0, len(wrap(helpText, min(m.width-4, 70)-4))-m.helpRows())
+}
+
+func (m *Model) dialogDetailLimit(d *dialog) int {
+	if d == nil || len(d.options) == 0 {
+		return 0
+	}
+	width := min(m.width-4, 76)
+	detailLines := wrap(d.detail, width-4)
+	optLines := len(d.options) + 3
+	maxRows := max(1, m.height-5)
+	detailRows := max(1, maxRows-optLines)
+	return max(0, len(detailLines)-detailRows)
 }
 
 func wrap(text string, width int) []string {

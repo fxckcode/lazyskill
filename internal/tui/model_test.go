@@ -819,7 +819,7 @@ func TestUpdateFromSourceAllStatesAndInfoTab(t *testing.T) {
 	if m.selectedSkill().Name != "guide" {
 		t.Fatalf("expected guide selected, got %+v", m.selectedSkill())
 	}
-	if !strings.Contains(m.View(), "press U to update from source") {
+	if !strings.Contains(m.View(), "Press U to update from source") {
 		t.Fatalf("missing trackable source in Info tab:\n%s", m.View())
 	}
 	press(m, "U")
@@ -832,7 +832,7 @@ func TestUpdateFromSourceAllStatesAndInfoTab(t *testing.T) {
 	if m.selectedSkill().Name != "pinned" {
 		t.Fatalf("expected pinned selected, got %+v", m.selectedSkill())
 	}
-	if !strings.Contains(m.View(), "pinned to") {
+	if !strings.Contains(m.View(), "Pinned install (will not auto-update)") || !strings.Contains(m.View(), "· pinned)") {
 		t.Fatalf("missing pinned source in Info tab:\n%s", m.View())
 	}
 	press(m, "U")
@@ -879,5 +879,79 @@ func TestUpdateFromSourceAllStatesAndInfoTab(t *testing.T) {
 	}
 	if data, err := os.ReadFile(guideFile); err != nil || string(data) != "local conflict\n" {
 		t.Fatalf("local content overwritten on conflict: %q, %v", data, err)
+	}
+}
+
+func TestUpdateFromSourceInfoTabWithLongPath(t *testing.T) {
+	home, project, storage := newTestPaths(t)
+	upstreamDir := filepath.Join(t.TempDir(), "long-upstream-skill-repo")
+	if err := os.MkdirAll(upstreamDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	gitUpstream := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", upstreamDir}, args...)...)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	gitUpstream("init")
+	gitUpstream("config", "--local", "user.name", "test")
+	gitUpstream("config", "--local", "user.email", "test@local")
+	gitUpstream("config", "--local", "commit.gpgsign", "false")
+	writeSkill(t, filepath.Join(upstreamDir, "SKILL.md"), "base\n")
+	gitUpstream("add", "SKILL.md")
+	gitUpstream("commit", "-m", "Base")
+
+	if err := storage.InstallFromGit(upstreamDir, "", "guide"); err != nil {
+		t.Fatal(err)
+	}
+	m := testModel(home, project, storage)
+	m.Update(tea.WindowSizeMsg{Width: 80, Height: 30})
+	press(m, "[")
+	view := m.View()
+	if !strings.Contains(view, "Press U to update from source") || !strings.Contains(view, "Source: Git") {
+		t.Fatalf("long path broke source hint in Info tab:\n%s", view)
+	}
+}
+
+func TestGuidedShareDialogScrollsDetailWithPinnedOptions(t *testing.T) {
+	t.Setenv("APPDATA", "")
+	home, project, storage := newTestPaths(t)
+	if _, err := storage.CreateSkill("guide", ""); err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{".claude", ".codex", ".cursor", ".windsurf", ".opencode"} {
+		if err := os.MkdirAll(filepath.Join(project, dir), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeSkill(t, filepath.Join(project, ".pi", "skills", "guide", "SKILL.md"), "local pi copy")
+
+	m := testModel(home, project, storage)
+	m.detect = func(home, project string) []agents.DetectedAgent { return agents.DetectWith(home, project, nil) }
+	deliver(m, m.refresh()())
+	m.Update(tea.WindowSizeMsg{Width: 76, Height: 15})
+
+	press(m, "g", "S")
+	initial := m.View()
+	if !strings.Contains(initial, "Claude Code") || !strings.Contains(initial, "Share with detected agents") || !strings.Contains(initial, "Switch scope") {
+		t.Fatalf("initial short-terminal guided dialog missing top detail or options:\n%s", initial)
+	}
+
+	for range 10 {
+		press(m, "J")
+	}
+	scrolled := m.View()
+	if !strings.Contains(scrolled, "Local copies preserved") || !strings.Contains(scrolled, "Share with detected agents") {
+		t.Fatalf("scrolled guided dialog missing conflict preview or pinned options:\n%s", scrolled)
+	}
+
+	special(m, tea.KeyPgUp)
+	special(m, tea.KeyPgUp)
+	backUp := m.View()
+	if !strings.Contains(backUp, "Claude Code") {
+		t.Fatalf("pgup did not scroll back to top detail:\n%s", backUp)
 	}
 }

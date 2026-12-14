@@ -48,6 +48,14 @@ func (m *Model) handleDialog(key tea.KeyMsg) tea.Cmd {
 			d.selected = min(d.selected+1, len(d.options)-1)
 		case "k", "up":
 			d.selected = max(d.selected-1, 0)
+		case "J":
+			d.offset = min(d.offset+1, m.dialogDetailLimit(d))
+		case "K":
+			d.offset = max(0, d.offset-1)
+		case "pgdown":
+			d.offset = min(d.offset+max(1, m.helpRows()/2), m.dialogDetailLimit(d))
+		case "pgup":
+			d.offset = max(0, d.offset-max(1, m.helpRows()/2))
 		case "enter":
 			m.dialog = nil
 			return d.options[d.selected].run()
