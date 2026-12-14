@@ -79,3 +79,20 @@ func withPinnedParent(root *os.Root, path string, run func(string) error) error 
 	}
 	return run(full)
 }
+
+const errPrivilegeNotHeld syscall.Errno = 1314
+
+func IsSymlinkPrivilegeError(err error) bool { return errors.Is(err, errPrivilegeNotHeld) }
+
+func probeSymlinkSupport() error {
+	tmp, err := os.MkdirTemp("", "lazyskill-symlink-probe-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(tmp)
+	target := filepath.Join(tmp, "target")
+	if err := os.WriteFile(target, []byte("probe"), 0600); err != nil {
+		return err
+	}
+	return os.Symlink(target, filepath.Join(tmp, "link"))
+}

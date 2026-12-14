@@ -249,6 +249,9 @@ func (m *Model) shareDialog() {
 	}
 	key, name, scope := storeKey(skill), skill.Name, m.scope
 	lines := []string{}
+	if err := store.CheckSymlinkSupport(); err != nil {
+		lines = append(lines, "Warning: "+store.ExplainSymlinkError(err))
+	}
 	locals := []string{}
 	for _, d := range m.detected {
 		if !d.Detected() {
@@ -534,4 +537,66 @@ func (m *Model) performKeyChange(action, selectPath string, job func(bool) error
 		}
 		return result
 	}
+}
+
+func (m *Model) actionsDialog() {
+	labels := []string{"Skills", "Agents", "Versions", "Preview"}
+	skill := m.selectedSkill()
+	detail := "No skill selected"
+	if skill != nil {
+		_, linked := skillBadges(*skill)
+		detail = fmt.Sprintf("%s · stored: %t · dirty: %t · linked agents: %d", skill.Name, skill.InStore, m.dirty[skill.StorePath], linked)
+	}
+	detail += fmt.Sprintf("\nScope: %s · detected agents: %d", m.scope, m.detectedCount())
+	options := []dialogOption{}
+	add := func(label, key string) {
+		options = append(options, dialogOption{label, func() tea.Cmd {
+			msg := tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(key)}
+			if key == " " {
+				msg = tea.KeyMsg{Type: tea.KeySpace}
+			}
+			if key == "enter" {
+				msg = tea.KeyMsg{Type: tea.KeyEnter}
+			}
+			_, cmd := m.Update(msg)
+			return cmd
+		}})
+	}
+	if skill != nil {
+		if !skill.InStore {
+			add("Import into central store (i)", "i")
+			add("Import & share with agents (s)", "S")
+		} else {
+			if m.focus == agentsPane && m.selectedAgent() != nil {
+				add("Toggle share for "+m.selectedAgent().Agent.Name+" (Space)", " ")
+			}
+			add("Share / unshare with agents (S)", "S")
+			if m.dirty[skill.StorePath] {
+				add("Save local version (u)", "u")
+			}
+			if m.upstream != nil && m.upstream.HasSource && !m.upstream.Pinned {
+				add("Update from Git source (U)", "U")
+			}
+			if m.focus == versionsPane && m.selectedVersion() != nil {
+				add("Restore selected version (Enter)", "enter")
+			}
+		}
+		add("Edit skill in editor (e)", "e")
+		if skill.InStore {
+			add("Rename skill (R)", "R")
+			add("Duplicate skill (y)", "y")
+			add("Delete skill (x)", "x")
+		}
+	}
+	add("Check all Git sources for updates (C)", "C")
+	add("Create new skill (n)", "n")
+	add("Install skill from Git (I)", "I")
+	other := agents.Global
+	if m.scope == agents.Global {
+		other = agents.Project
+	}
+	add("Switch sharing scope to "+other+" (g)", "g")
+	add("Toggle undetected agents (a)", "a")
+	add("Doctor & diagnostics (D)", "D")
+	m.dialog = &dialog{title: "Actions · " + labels[m.focus], detail: detail, options: options}
 }

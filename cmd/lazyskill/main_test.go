@@ -681,3 +681,15 @@ func TestUpdateUpstreamCLIOutcomes(t *testing.T) {
 		t.Fatalf("updated json = %q, %+v, %v", out.String(), res, err)
 	}
 }
+
+func TestDoctorReportsSymlinkProbeFailure(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Cleanup(store.SetSymlinkProbe(func() error { return errors.New("probe failed") }))
+	var out bytes.Buffer
+	_ = run([]string{"--store", filepath.Join(t.TempDir(), "store"), "doctor", "--json"}, &out, io.Discard)
+	if !strings.Contains(out.String(), "symlink") || !strings.Contains(out.String(), "probe failed") {
+		t.Fatalf("doctor output: %s", out.String())
+	}
+}

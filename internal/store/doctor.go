@@ -10,6 +10,24 @@ import (
 	"github.com/fxckcode/lazyskill/internal/agents"
 )
 
+var symlinkProbe = probeSymlinkSupport
+
+func CheckSymlinkSupport() error { return symlinkProbe() }
+func SetSymlinkProbe(fn func() error) func() {
+	old := symlinkProbe
+	symlinkProbe = fn
+	return func() { symlinkProbe = old }
+}
+func ExplainSymlinkError(err error) string {
+	if err == nil {
+		return ""
+	}
+	if IsSymlinkPrivilegeError(err) {
+		return "Windows blocked symlink creation (missing privilege). Enable Developer Mode in Windows Settings -> System -> For developers (or run as Administrator), then retry."
+	}
+	return err.Error()
+}
+
 type DoctorIssue struct {
 	Kind   string `json:"kind"`
 	Path   string `json:"path"`
@@ -42,6 +60,9 @@ func (s *Store) Doctor(home, project string) ([]DoctorIssue, error) {
 
 func (s *Store) DoctorContext(ctx context.Context, home, project string) ([]DoctorIssue, error) {
 	issues := s.MetadataIssues()
+	if err := CheckSymlinkSupport(); err != nil {
+		issues = append(issues, DoctorIssue{Kind: "symlink", Path: s.Path, Detail: ExplainSymlinkError(err)})
+	}
 	ready, err := s.initialized()
 	if err != nil {
 		return nil, err

@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -1040,5 +1041,79 @@ func TestGuidedShareDialogScrollsDetailWithPinnedOptions(t *testing.T) {
 	backUp := m.View()
 	if !strings.Contains(backUp, "Claude Code") {
 		t.Fatalf("pgup did not scroll back to top detail:\n%s", backUp)
+	}
+}
+
+func TestActionsMenuAndEmptyOnboardingT5(t *testing.T) {
+	home, project, storage := newTestPaths(t)
+	m := New(home, project, storage)
+	m.loading = false
+	rows := strings.Join(m.skillRows(80, 10), "\n") + strings.Join(m.previewLines(), "\n")
+	for _, want := range []string{"Create a skill", "Install from Git", "Actions menu", "Detected CLI agents:"} {
+		if !strings.Contains(rows, want) {
+			t.Errorf("missing %q: %s", want, rows)
+		}
+	}
+	press(m, "m")
+	if m.dialog == nil || !strings.Contains(m.dialog.title, "Actions") {
+		t.Fatal("missing actions menu")
+	}
+}
+
+func TestActionsContextAndSymlinkWarningT5(t *testing.T) {
+	home, project, storage := newTestPaths(t)
+	m := New(home, project, storage)
+	m.loading = false
+	m.skills = []agents.Skill{{Name: "guide", StorePath: "guide"}}
+	m.matches = []int{0}
+	m.actionsDialog()
+	labels := func() string {
+		var a []string
+		for _, o := range m.dialog.options {
+			a = append(a, o.label)
+		}
+		return strings.Join(a, "\n")
+	}
+	for _, want := range []string{"Import into central store", "Import & share"} {
+		if !strings.Contains(labels(), want) {
+			t.Fatal(labels())
+		}
+	}
+	m.dialog = nil
+	m.skills = nil
+	m.matches = nil
+	m.actionsDialog()
+	for i, option := range m.dialog.options {
+		if strings.Contains(option.label, "Create new skill") {
+			m.dialog.selected = i
+			break
+		}
+	}
+	special(m, tea.KeyEnter)
+	if m.dialog == nil || !strings.Contains(m.dialog.title, "New skill") {
+		t.Fatalf("action did not open create dialog: %+v", m.dialog)
+	}
+	m.dialog = nil
+	m.skills = []agents.Skill{{Name: "guide", StorePath: "guide"}}
+	m.matches = []int{0}
+	m.skills[0].InStore = true
+	m.dirty = map[string]bool{"guide": true}
+	m.actionsDialog()
+	for _, want := range []string{"Save local version", "Share / unshare"} {
+		if !strings.Contains(labels(), want) {
+			t.Fatal(labels())
+		}
+	}
+	t.Cleanup(store.SetSymlinkProbe(func() error { return errors.New("enable symlinks") }))
+	m.shareDialog()
+	if !strings.Contains(m.dialog.detail, "Warning: enable symlinks") {
+		t.Fatal(m.dialog.detail)
+	}
+	m.skills[0].Installations = []agents.Installation{{AgentID: "claude", PointsToStore: true}}
+	m.tabs = 2
+	m.width = 120
+	m.height = 40
+	if !strings.Contains(strings.Join(m.previewLines(), "\n"), "Shared impact: edits apply to") {
+		t.Fatal(m.previewLines())
 	}
 }

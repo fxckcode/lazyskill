@@ -104,6 +104,9 @@ func (s *Store) SetAgentLinksWithOptions(name, agentID, scope, home, project str
 			result := LinkResult{Agent: agent.ID, Path: dir, Status: status}
 			if opErr != nil {
 				result.Error = opErr.Error()
+				if IsSymlinkPrivilegeError(opErr) {
+					result.Error = ExplainSymlinkError(opErr)
+				}
 				result.Status = "error"
 				errs = append(errs, fmt.Errorf("%s: %w", agent.ID, opErr))
 			}

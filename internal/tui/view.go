@@ -22,6 +22,7 @@ var (
 )
 
 var helpText = strings.Join([]string{
+	"m                     Open contextual actions menu",
 	"1 / 2 / 3 / 4         Focus Skills, Agents, Versions, Preview",
 	"Tab / Shift+Tab       Cycle focus forward / back",
 	"j / k, ↑ / ↓          Select next / previous row",
@@ -86,7 +87,12 @@ func (m *Model) View() string {
 			detailLines := wrap(d.detail, width-4)
 			optLines := make([]string, 0, len(d.options)+3)
 			optLines = append(optLines, "")
-			for i, o := range d.options {
+			optionStart, optionEnd := 0, len(d.options)
+			if len(d.options)+4 > maxRows {
+				optionStart, optionEnd = window(d.selected, len(d.options), max(1, maxRows-4))
+			}
+			for i := optionStart; i < optionEnd; i++ {
+				o := d.options[i]
 				row := fmt.Sprintf("  %d. %s", i+1, o.label)
 				if i == d.selected {
 					row = selection.Render(fmt.Sprintf("› %d. %s", i+1, o.label))
@@ -151,7 +157,7 @@ func (m *Model) View() string {
 	lines := m.previewLines()
 	offset := min(m.previewOffset, max(0, len(lines)-m.previewRows()))
 	right := box(title, lines[offset:], l.right, l.body, m.focus == previewPane)
-	hints := "lazyskill · ? help · a agents · s/S share · u save version · U update source · i import · n new · q quit"
+	hints := "lazyskill · m actions · ? help · a agents · s/S share · u save · U update · C check · q quit"
 	status := m.status
 	if status == "" {
 		status = "Ready · " + m.project
@@ -195,7 +201,17 @@ func (m *Model) skillRows(width, height int) []string {
 		} else if m.query != "" {
 			hint = "No matching skills"
 		}
-		return []string{faint.Render(clip(hint, width))}
+		rows := []string{faint.Render(clip(hint, width))}
+		if !m.loading && m.query != "" && height > 1 {
+			rows = append(rows, faint.Render(clip("Esc to clear filter", width)))
+		} else if !m.loading && m.query == "" && len(m.skills) == 0 {
+			for _, line := range []string{"n  Create a skill", "I  Install from Git", "m  Actions menu"} {
+				if len(rows) < height {
+					rows = append(rows, faint.Render(clip(line, width)))
+				}
+			}
+		}
+		return rows
 	}
 	rows := make([]string, 0, height)
 	cursor := m.cursor[skillsPane]
@@ -306,15 +322,37 @@ func listRow(label, suffix string, width int, selected bool) string {
 }
 
 func (m *Model) previewLines() []string {
+	skill := m.selectedSkill()
+	if skill == nil {
+		names := []string{}
+		for _, d := range m.detected {
+			if d.Detected() {
+				names = append(names, d.Agent.Name)
+			}
+		}
+		detected := strings.Join(names, ", ")
+		if detected == "" {
+			detected = "none (press a in Agents to view all)"
+		}
+		emptyLines := []string{
+			"No skill selected",
+			"Get started:",
+			"  n  Create a new skill in the central store",
+			"  I  Install a skill from a Git repository",
+			"  m  Open contextual actions menu",
+			"  r  Rescan agent skill directories",
+			"Detected CLI agents: " + detected,
+		}
+		if w := m.layout().right - 4; w > 0 {
+			return wrap(strings.Join(emptyLines, "\n"), w)
+		}
+		return emptyLines
+	}
 	if m.tabs == 1 {
 		if m.diff == "" {
 			return []string{"No version diff to display"}
 		}
 		return wrap(m.diff, m.layout().right-4)
-	}
-	skill := m.selectedSkill()
-	if skill == nil {
-		return []string{"No skill selected", "", "Install a skill in an agent directory,", "then press r to rescan."}
 	}
 	if m.tabs == 0 {
 		if len(skill.Installations) != 0 && skill.Installations[0].Broken {
@@ -328,6 +366,9 @@ func (m *Model) previewLines() []string {
 	}
 	if skill.InStore {
 		lines = append(lines, "", "Store: "+skill.StorePath)
+		if _, linked := skillBadges(*skill); linked > 0 {
+			lines = append(lines, fmt.Sprintf("Shared impact: edits apply to %d linked agent(s)", linked))
+		}
 		if update := m.updates[storeKey(skill)]; update.State == store.CheckUpdateAvailable {
 			lines = append(lines, fmt.Sprintf("  Update available (%s → %s)", shortCommit(update.CurrentCommit), shortCommit(update.RemoteCommit)))
 		}
@@ -421,8 +462,12 @@ func (m *Model) dialogDetailLimit(d *dialog) int {
 	}
 	width := min(m.width-4, 76)
 	detailLines := wrap(d.detail, width-4)
-	optLines := len(d.options) + 3
 	maxRows := max(1, m.height-5)
+	optCount := len(d.options)
+	if optCount+4 > maxRows {
+		optCount = max(1, maxRows-4)
+	}
+	optLines := optCount + 3
 	detailRows := max(1, maxRows-optLines)
 	return max(0, len(detailLines)-detailRows)
 }

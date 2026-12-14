@@ -1,11 +1,13 @@
 package store
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/fxckcode/lazyskill/internal/agents"
@@ -472,4 +474,55 @@ func TestDetectedBatchSelection(t *testing.T) {
 		t.Fatalf("unexpected cursor conflict result: %+v", cursorResult)
 	}
 	assertContent(t, cursorSkill, "local cursor copy")
+}
+
+func TestSymlinkProbeT5(t *testing.T) {
+	restore := SetSymlinkProbe(func() error { return errors.New("probe failed") })
+	t.Cleanup(restore)
+	if err := CheckSymlinkSupport(); err == nil || ExplainSymlinkError(err) != "probe failed" {
+		t.Fatalf("unexpected probe: %v", err)
+	}
+}
+
+func TestDoctorSymlinkProbe(t *testing.T) {
+	home, project := t.TempDir(), t.TempDir()
+	s := New(filepath.Join(t.TempDir(), "store"))
+	for _, tc := range []struct {
+		name  string
+		probe error
+		want  bool
+	}{{"supported", nil, false}, {"unsupported", errors.New("probe failed"), true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Cleanup(SetSymlinkProbe(func() error { return tc.probe }))
+			issues, err := s.Doctor(home, project)
+			if err != nil {
+				t.Fatal(err)
+			}
+			found := false
+			for _, issue := range issues {
+				if issue.Kind == "symlink" {
+					found = true
+					if issue.Detail != "probe failed" {
+						t.Fatal(issue.Detail)
+					}
+				}
+			}
+			if found != tc.want {
+				t.Fatalf("issues: %+v", issues)
+			}
+		})
+	}
+	if ExplainSymlinkError(nil) != "" {
+		t.Fatal("nil error explanation")
+	}
+}
+
+func TestExplainWindowsSymlinkPrivilege(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows privilege error")
+	}
+	err := &os.LinkError{Err: syscall.Errno(1314)}
+	if !IsSymlinkPrivilegeError(err) || !strings.Contains(ExplainSymlinkError(err), "Developer Mode") {
+		t.Fatalf("missing guidance: %s", ExplainSymlinkError(err))
+	}
 }

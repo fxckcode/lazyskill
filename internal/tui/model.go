@@ -366,7 +366,7 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.dialog != nil {
 			return m, m.handleDialog(msg)
 		}
-		if m.busy != "" && strings.Contains("i u n R x e D S r s c enter I U C y z  ", key) {
+		if m.busy != "" && strings.Contains("i u n R x e D S r s c enter I U C y z m  ", key) {
 			return m, nil
 		}
 		if m.help {
@@ -415,6 +415,8 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.scrollPreview(m.previewRows())
 		case "pgup":
 			m.scrollPreview(-m.previewRows())
+		case "m":
+			m.actionsDialog()
 		case "?":
 			m.help, m.helpOffset = true, 0
 		case "!":
