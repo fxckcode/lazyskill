@@ -1,6 +1,9 @@
 package tui
 
 import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -2065,4 +2068,156 @@ func TestHubSingleSkill(t *testing.T) {
 	if skill := m.selectedSkill(); skill == nil || storeKey(skill) != "solo" {
 		t.Fatalf("selected = %+v (status %q)", skill, m.status)
 	}
+}
+
+func TestWellKnownUpdateFromTUI(t *testing.T) {
+	var (
+		mu      sync.Mutex
+		body    []byte
+		digest  string
+		publish = func(text string) {
+			doc := "---\nname: alpha\ndescription: Well-known skill\n---\n" + text + "\n"
+			sum := sha256.Sum256([]byte(doc))
+			mu.Lock()
+			body = []byte(doc)
+			digest = "sha256:" + hex.EncodeToString(sum[:])
+			mu.Unlock()
+		}
+	)
+	publish("v1")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		currentBody := body
+		currentDigest := digest
+		mu.Unlock()
+		switch r.URL.Path {
+		case "/.well-known/agent-skills/index.json":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"$schema": "https://schemas.agentskills.io/discovery/0.2.0/schema.json",
+				"skills": []map[string]any{{
+					"name":        "alpha",
+					"description": "Well-known skill",
+					"type":        "skill-md",
+					"url":         "/skills/alpha.md",
+					"digest":      currentDigest,
+				}},
+			})
+		case "/skills/alpha.md":
+			_, _ = w.Write(currentBody)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	t.Run("project lockfile U and Adopt or Overwrite", func(t *testing.T) {
+		t.Setenv("XDG_STATE_HOME", "")
+		publish("v1")
+		home, project, storage := hubPaths(t)
+		results, err := store.InstallToSkillsLock(context.Background(), server.URL, store.SkillsInstallOptions{
+			Home: home, Project: project, Scope: agents.Project, Agents: []string{"agents"},
+		})
+		if err != nil || len(results) != 1 {
+			t.Fatalf("InstallToSkillsLock = %+v, %v", results, err)
+		}
+
+		m := testModel(home, project, storage)
+		m.Update(tea.WindowSizeMsg{Width: 110, Height: 30})
+		if len(m.skills) == 0 {
+			t.Fatal("expected scanned skill")
+		}
+		press(m, "]")
+		press(m, "]")
+		info := strings.Join(m.previewLines(), "\n")
+		if !strings.Contains(info, "Press U to update from source") {
+			t.Fatalf("Info tab lacks update hint:\n%s", info)
+		}
+
+		press(m, "m")
+		labels := strings.Join(optionLabels(m), "\n")
+		if !strings.Contains(labels, "Update in-place from source (U)") {
+			t.Fatalf("actions menu missing well-known update:\n%s", labels)
+		}
+		special(m, tea.KeyEsc)
+
+		publish("v2")
+		press(m, "U")
+		if m.failed || m.status != "Updated alpha from source" || m.dialog != nil {
+			t.Fatalf("status=%q failed=%t dialog=%+v", m.status, m.failed, m.dialog)
+		}
+		if got := readFile(t, filepath.Join(results[0].Path, "SKILL.md")); !strings.Contains(got, "v2") {
+			t.Fatalf("updated SKILL.md = %q", got)
+		}
+
+		press(m, "U")
+		if m.failed || m.status != "alpha is already up to date" || m.dialog != nil {
+			t.Fatalf("repeat status=%q failed=%t dialog=%+v", m.status, m.failed, m.dialog)
+		}
+
+		writeSkill(t, filepath.Join(results[0].Path, "SKILL.md"), "---\nname: alpha\n---\nlocal edit\n")
+		publish("v3")
+		press(m, "r")
+		press(m, "U")
+		wantDialog(t, m, "Local changes")
+		if opts := optionLabels(m); !slices.Contains(opts, "Adopt into lazyskill store (keep local edits)") ||
+			!slices.Contains(opts, "Overwrite from source (discard local changes)") {
+			t.Fatalf("unexpected dialog options: %v", opts)
+		}
+		choose(t, m, "Overwrite from source")
+		if m.failed || m.status != "Updated alpha from source" {
+			t.Fatalf("overwrite status=%q failed=%t", m.status, m.failed)
+		}
+		if got := readFile(t, filepath.Join(results[0].Path, "SKILL.md")); !strings.Contains(got, "v3") {
+			t.Fatalf("overwritten SKILL.md = %q", got)
+		}
+	})
+
+	t.Run("global lockfile U", func(t *testing.T) {
+		t.Setenv("XDG_STATE_HOME", "")
+		publish("v1")
+		home, project, storage := hubPaths(t)
+		results, err := store.InstallToSkillsLock(context.Background(), server.URL, store.SkillsInstallOptions{
+			Home: home, Project: project, Scope: agents.Global, Agents: []string{"agents"},
+		})
+		if err != nil || len(results) != 1 {
+			t.Fatalf("InstallToSkillsLock = %+v, %v", results, err)
+		}
+
+		m := testModel(home, project, storage)
+		m.Update(tea.WindowSizeMsg{Width: 110, Height: 30})
+		publish("v2")
+		press(m, "U")
+		if m.failed || m.status != "Updated alpha from source" || m.dialog != nil {
+			t.Fatalf("status=%q failed=%t dialog=%+v", m.status, m.failed, m.dialog)
+		}
+		if got := readFile(t, filepath.Join(results[0].Path, "SKILL.md")); !strings.Contains(got, "v2") {
+			t.Fatalf("updated global SKILL.md = %q", got)
+		}
+	})
+
+	t.Run("stored well-known info tab and U", func(t *testing.T) {
+		publish("v1")
+		home, project, storage := hubPaths(t)
+		if _, err := storage.InstallFromSource(server.URL, store.InstallOptions{}); err != nil {
+			t.Fatal(err)
+		}
+
+		m := testModel(home, project, storage)
+		m.Update(tea.WindowSizeMsg{Width: 110, Height: 30})
+		press(m, "]")
+		press(m, "]")
+		info := strings.Join(m.previewLines(), "\n")
+		if !strings.Contains(info, "Source: well-known (sha256:") || strings.Contains(info, "Source: Git") {
+			t.Fatalf("unexpected stored well-known Info tab:\n%s", info)
+		}
+
+		publish("v2")
+		press(m, "U")
+		if m.failed || m.status != "Updated alpha from source" || m.dialog != nil {
+			t.Fatalf("status=%q failed=%t dialog=%+v", m.status, m.failed, m.dialog)
+		}
+		if got := readFile(t, filepath.Join(storage.Path, "alpha", "SKILL.md")); !strings.Contains(got, "v2") {
+			t.Fatalf("updated stored SKILL.md = %q", got)
+		}
+	})
 }

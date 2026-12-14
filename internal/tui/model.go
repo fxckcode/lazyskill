@@ -239,10 +239,18 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		switch msg.result.Outcome {
 		case store.UpstreamUpdated:
 			delete(m.updates, msg.key)
-			m.setStatus(fmt.Sprintf("Updated %s from source (%s)", msg.name, commitChange(msg.result.PreviousCommit, msg.result.Commit)), nil)
+			status := fmt.Sprintf("Updated %s from source", msg.name)
+			if msg.result.PreviousCommit != "" || msg.result.Commit != "" {
+				status = fmt.Sprintf("Updated %s from source (%s)", msg.name, commitChange(msg.result.PreviousCommit, msg.result.Commit))
+			}
+			m.setStatus(status, nil)
 		case store.UpstreamUpToDate:
 			delete(m.updates, msg.key)
-			m.setStatus(fmt.Sprintf("%s is already up to date (%s)", msg.name, shortCommit(msg.result.Commit)), nil)
+			status := fmt.Sprintf("%s is already up to date", msg.name)
+			if msg.result.Commit != "" {
+				status = fmt.Sprintf("%s is already up to date (%s)", msg.name, shortCommit(msg.result.Commit))
+			}
+			m.setStatus(status, nil)
 		case store.UpstreamPinned:
 			m.setStatus(fmt.Sprintf("%s is pinned to %s (%s); not updated", msg.name, msg.result.Ref, shortCommit(msg.result.Commit)), nil)
 		}

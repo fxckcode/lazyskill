@@ -538,15 +538,30 @@ func (m *Model) upstreamUpdate() tea.Cmd {
 	})
 }
 
-// gitBacked reports whether a lockfile source type can be fetched again.
-func gitBacked(sourceType string) bool {
-	return sourceType == store.SourceGitHub || sourceType == store.SourceGitLab || sourceType == store.SourceGit
+// updatableLockSource reports whether a lockfile entry records a source that
+// can be checked and fetched again.
+func updatableLockSource(p *store.SkillProvenance) bool {
+	if p == nil {
+		return false
+	}
+	switch p.SourceType {
+	case store.SourceGitHub, store.SourceGitLab, store.SourceGit:
+		return true
+	case store.SourceWellKnown:
+		base := p.SourceBaseURL
+		if p.LockScope == agents.Project {
+			base = p.SourceURL
+		}
+		return base != "" && p.WellKnownDigest != ""
+	default:
+		return false
+	}
 }
 
 // lockedUpstreamUpdate updates in place a skill a skills lockfile manages.
 func (m *Model) lockedUpstreamUpdate(skill agents.Skill, provenance *store.SkillProvenance) tea.Cmd {
-	if !gitBacked(provenance.SourceType) {
-		m.dialog = &dialog{title: "Update from source · " + skill.Name, detail: "No Git source configured.\nThe skills lockfile does not record a Git repository for this skill."}
+	if !updatableLockSource(provenance) {
+		m.dialog = &dialog{title: "Update from source · " + skill.Name, detail: "No updatable source configured.\nThe skills lockfile does not record an updatable Git or well-known source for this skill."}
 		return nil
 	}
 	scope, key := provenance.LockScope, m.lockKeys[skill.Identity()]
@@ -691,7 +706,7 @@ func (m *Model) actionsDialog() {
 	if skill != nil {
 		if provenance := m.lockedProvenance(*skill); provenance != nil {
 			add("Adopt into lazyskill store (i)", "i")
-			if gitBacked(provenance.SourceType) {
+			if updatableLockSource(provenance) {
 				add("Update in-place from source (U)", "U")
 			}
 			add("Adopt & share with agents (S)", "S")
@@ -707,7 +722,7 @@ func (m *Model) actionsDialog() {
 				add("Save local version (u)", "u")
 			}
 			if m.upstream != nil && m.upstream.HasSource && !m.upstream.Pinned {
-				add("Update from Git source (U)", "U")
+				add("Update from source (U)", "U")
 			}
 			if m.focus == versionsPane && m.selectedVersion() != nil {
 				add("Restore selected version (Enter)", "enter")

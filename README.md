@@ -126,8 +126,9 @@ must use HTTPS, or HTTP on localhost.
 `update --check` and `update --upstream` cover stored and lockfile skills. They
 compare the skill's own folder, so unrelated commits in a repository with many
 skills are not reported. `update --check` and the TUI Info tab give a GitHub
-compare URL when one applies. When a name belongs to both the store and a lockfile, or to both lockfiles, select one
-with `--target` and `--scope`.
+compare URL when one applies. When a name belongs to both the store and an independent lockfile skill, select one
+with `--target` and `--scope` (when a name is in both lockfiles only, project takes
+precedence over global unless `--scope global` is passed).
 
 GitHub folders are compared through the GitHub API, trying anonymous access,
 then `GITHUB_TOKEN` or `GH_TOKEN`, then `gh api`, and falling back to Git.
@@ -189,7 +190,7 @@ to the directory you launch from or set with `--dir`.
 | `u` | Save local version (Git snapshot) |
 | Enter / `c` | Confirm restore of the selected version in the Versions pane |
 | `v` | Pin or clear the first version for comparison |
-| `J` / `K`, Page Up / Page Down, mouse wheel | Scroll the preview, diff, or dialog details |
+| `J` / `K`, Page Up / Page Down | Scroll preview, diff, or dialog details (mouse wheel scrolls preview) |
 | `r` / Esc | Rescan the filesystem immediately or cancel a scan; idle scans run every five seconds |
 | `D` / `!` | Open doctor and repair / inspect full error details |
 | `?` | Toggle help |

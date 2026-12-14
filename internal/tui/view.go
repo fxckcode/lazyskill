@@ -35,7 +35,7 @@ var helpText = strings.Join([]string{
 	"Space / s             Toggle agent sharing or open guided sharing",
 	"S                     Open guided share or unshare menu",
 	"i                     Import (adopt) and link the selected skill",
-	"I / m                 Install Hub: skills.sh search, URL, or path",
+	"I                     Install Hub: skills.sh search, URL, or path (also in m)",
 	"  Space / a           Toggle one / all skills in the Hub list",
 	"  Destination         lazyskill store or skills lockfile",
 	"  Esc                 Back one step; cancel a search or install",
@@ -461,6 +461,16 @@ func (m *Model) previewLines() []string {
 					"  "+source.URL,
 					"  Pinned install (will not auto-update)",
 				)
+			case source.SourceType == store.SourceWellKnown:
+				label := "Source: well-known"
+				if source.WellKnownDigest != "" {
+					label = fmt.Sprintf("Source: well-known (%s)", shortDigest(source.WellKnownDigest))
+				}
+				lines = append(lines,
+					label,
+					"  "+source.URL,
+					"  Press U to update from source",
+				)
 			default:
 				lines = append(lines,
 					fmt.Sprintf("Source: Git (%s · %s)", ref, shortCommit(source.Commit)),
@@ -473,7 +483,7 @@ func (m *Model) previewLines() []string {
 		lines = append(lines, "", "Store: not imported (i to import)")
 		if provenance := m.lockedProvenance(*skill); provenance != nil {
 			lines = append(lines, updateLines("", m.updates[m.updateKeyFor(*skill)])...)
-			if gitBacked(provenance.SourceType) {
+			if updatableLockSource(provenance) {
 				lines = append(lines, "Press U to update from source")
 			}
 		}
@@ -527,6 +537,13 @@ func updateLines(indent string, update store.UpstreamCheckResult) []string {
 		lines = append(lines, "Compare: "+inline(update.CompareURL))
 	}
 	return lines
+}
+
+func shortDigest(digest string) string {
+	if hexPart, ok := strings.CutPrefix(digest, "sha256:"); ok && len(hexPart) > 12 {
+		return "sha256:" + hexPart[:12]
+	}
+	return digest
 }
 
 // provenanceLines renders what the last scan found about the skill. Lockfile
