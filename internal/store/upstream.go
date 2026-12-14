@@ -94,6 +94,188 @@ type UpstreamUpdateResult struct {
 	URL            string          `json:"url,omitempty"`
 }
 
+type UpstreamCheckState string
+
+const (
+	CheckUpToDate        UpstreamCheckState = "up_to_date"
+	CheckUpdateAvailable UpstreamCheckState = "update_available"
+	CheckPinned          UpstreamCheckState = "pinned"
+	CheckNoSource        UpstreamCheckState = "no_source"
+	CheckError           UpstreamCheckState = "error"
+)
+
+type UpstreamCheckResult struct {
+	Key           string             `json:"key"`
+	State         UpstreamCheckState `json:"state"`
+	CurrentCommit string             `json:"current_commit,omitempty"`
+	RemoteCommit  string             `json:"remote_commit,omitempty"`
+	Ref           string             `json:"ref,omitempty"`
+	URL           string             `json:"url,omitempty"`
+	Dirty         bool               `json:"dirty,omitempty"`
+	Error         string             `json:"error,omitempty"`
+}
+
+type UpstreamBatchOutcome string
+
+const (
+	BatchUpdated  UpstreamBatchOutcome = "updated"
+	BatchUpToDate UpstreamBatchOutcome = "up_to_date"
+	BatchPinned   UpstreamBatchOutcome = "pinned"
+	BatchNoSource UpstreamBatchOutcome = "no_source"
+	BatchDirty    UpstreamBatchOutcome = "dirty"
+	BatchConflict UpstreamBatchOutcome = "conflict"
+	BatchError    UpstreamBatchOutcome = "error"
+)
+
+type UpstreamBatchResult struct {
+	Key            string               `json:"key"`
+	Outcome        UpstreamBatchOutcome `json:"outcome"`
+	PreviousCommit string               `json:"previous_commit,omitempty"`
+	Commit         string               `json:"commit,omitempty"`
+	Ref            string               `json:"ref,omitempty"`
+	URL            string               `json:"url,omitempty"`
+	Error          string               `json:"error,omitempty"`
+}
+
+func (s *Store) CheckUpstream(name string) (UpstreamCheckResult, error) {
+	return s.CheckUpstreamContext(context.Background(), name)
+}
+
+func (s *Store) CheckUpstreamContext(ctx context.Context, name string) (result UpstreamCheckResult, err error) {
+	result.Key = name
+	defer func() {
+		if err != nil {
+			result.State = CheckError
+			result.Error = err.Error()
+		}
+	}()
+	status, err := s.UpstreamStatusContext(ctx, name)
+	if err != nil {
+		return result, err
+	}
+	if !status.HasSource {
+		result.State = CheckNoSource
+		return result, nil
+	}
+	source := status.Source
+	result.CurrentCommit, result.Ref, result.URL, result.Dirty = source.Commit, source.Ref, source.URL, status.Dirty
+	if status.Pinned {
+		result.State = CheckPinned
+		return result, nil
+	}
+	remote, err := gitRemote(source.URL)
+	if err != nil {
+		return result, err
+	}
+	refs := []string{"HEAD"}
+	if source.Ref != "" {
+		refs = []string{source.Ref}
+		if !strings.HasPrefix(source.Ref, "refs/") {
+			refs = []string{"refs/heads/" + source.Ref, source.Ref}
+		}
+	}
+	args := append([]string{"-c", "protocol.ext.allow=never", "ls-remote", "--", remote}, refs...)
+	cmd := exec.CommandContext(ctx, "git", args...)
+	isolateGit(cmd)
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		return result, fmt.Errorf("check upstream: %w: %s", err, strings.TrimSpace(string(output)))
+	}
+	lines := strings.Split(string(output), "\n")
+	for _, ref := range refs {
+		for _, line := range lines {
+			fields := strings.Fields(line)
+			if len(fields) >= 2 && (fields[1] == ref || (!strings.HasPrefix(ref, "refs/") && strings.HasSuffix(fields[1], "/"+ref))) {
+				result.RemoteCommit = fields[0]
+				break
+			}
+		}
+		if result.RemoteCommit != "" {
+			break
+		}
+	}
+	if result.RemoteCommit == "" {
+		return result, fmt.Errorf("upstream ref %q not found", source.Ref)
+	}
+	result.State = CheckUpdateAvailable
+	if result.RemoteCommit == source.Commit {
+		result.State = CheckUpToDate
+	}
+	return result, nil
+}
+
+func (s *Store) upstreamKeys() ([]string, error) {
+	entries, err := os.ReadDir(s.Path)
+	if errors.Is(err, os.ErrNotExist) {
+		return []string{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	keys := []string{}
+	for _, entry := range entries {
+		if entry.IsDir() && !strings.HasPrefix(entry.Name(), ".") {
+			keys = append(keys, entry.Name())
+		}
+	}
+	return keys, nil
+}
+
+func (s *Store) CheckAllUpstreams() ([]UpstreamCheckResult, error) {
+	return s.CheckAllUpstreamsContext(context.Background())
+}
+func (s *Store) CheckAllUpstreamsContext(ctx context.Context) ([]UpstreamCheckResult, error) {
+	keys, err := s.upstreamKeys()
+	if err != nil {
+		return nil, err
+	}
+	results := make([]UpstreamCheckResult, 0, len(keys))
+	var joined error
+	for _, key := range keys {
+		if err := ctx.Err(); err != nil {
+			return results, err
+		}
+		result, err := s.CheckUpstreamContext(ctx, key)
+		if err != nil {
+			result.State, result.Error = CheckError, err.Error()
+			joined = errors.Join(joined, fmt.Errorf("%s: %w", key, err))
+		}
+		results = append(results, result)
+	}
+	return results, joined
+}
+
+func (s *Store) UpdateAllFromUpstream() ([]UpstreamBatchResult, error) {
+	keys, err := s.upstreamKeys()
+	if err != nil {
+		return nil, err
+	}
+	results := make([]UpstreamBatchResult, 0, len(keys))
+	var joined error
+	for _, key := range keys {
+		update, err := s.UpdateFromUpstreamResult(key)
+		result := UpstreamBatchResult{Key: key, PreviousCommit: update.PreviousCommit, Commit: update.Commit, Ref: update.Ref, URL: update.URL}
+		switch {
+		case errors.Is(err, ErrNoUpstream):
+			result.Outcome = BatchNoSource
+		case errors.Is(err, ErrSkillDirty):
+			result.Outcome = BatchDirty
+		case errors.Is(err, ErrUpstreamConflict):
+			result.Outcome = BatchConflict
+		case err != nil:
+			result.Outcome = BatchError
+		default:
+			result.Outcome = UpstreamBatchOutcome(update.Outcome)
+		}
+		if err != nil && !errors.Is(err, ErrNoUpstream) {
+			result.Error = err.Error()
+			joined = errors.Join(joined, fmt.Errorf("%s: %w", key, err))
+		}
+		results = append(results, result)
+	}
+	return results, joined
+}
+
 func (s *Store) UpstreamStatus(name string) (UpstreamStatus, error) {
 	return s.UpstreamStatusContext(context.Background(), name)
 }

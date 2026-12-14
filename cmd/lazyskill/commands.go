@@ -16,8 +16,8 @@ import (
 )
 
 type commandOptions struct {
-	json, keepCopy, fix, upstream, force, includeUndetected bool
-	name, ref, description, message, agent, scope           string
+	json, keepCopy, fix, upstream, force, includeUndetected, check, all, messageSet bool
+	name, ref, description, message, agent, scope                                   string
 }
 
 var commandUsage = map[string]string{
@@ -25,7 +25,7 @@ var commandUsage = map[string]string{
 	"import": "<path> [--name KEY] [--keep-copy]", "install": "<url> [--name KEY] [--ref REF]",
 	"create": "<key> [--description TEXT]", "rename": "<old-key> <new-key> [--force]", "delete": "<key> [--force]", "duplicate": "<key> <new-key>",
 	"share": "<key> --agent ID|all [--scope global|project] [--include-undetected]", "unshare": "<key> --agent ID|all [--scope global|project] [--include-undetected]",
-	"update": "<key> [--message TEXT | --upstream]", "history": "<key>", "diff": "<key> [<from> [<to>]]",
+	"update": "[<key> | --all] [--message TEXT | --upstream | --check]", "history": "<key>", "diff": "<key> [<from> [<to>]]",
 	"checkout": "<key> <commit>", "restore": "<key> <commit>", "doctor": "[--fix]",
 }
 
@@ -33,7 +33,7 @@ func (o commandOptions) run(command string, args []string, home, project string,
 	arity := map[string][2]int{
 		"agents": {0, 0}, "list": {0, 0}, "show": {1, 1}, "import": {1, 1}, "install": {1, 1}, "create": {1, 1},
 		"edit": {1, 1}, "rename": {2, 2}, "delete": {1, 1}, "duplicate": {2, 2}, "share": {1, 1}, "unshare": {1, 1},
-		"update": {1, 1}, "history": {1, 1}, "diff": {1, 3}, "checkout": {2, 2}, "restore": {2, 2}, "doctor": {0, 0},
+		"update": {0, 1}, "history": {1, 1}, "diff": {1, 3}, "checkout": {2, 2}, "restore": {2, 2}, "doctor": {0, 0},
 	}
 	limit, known := arity[command]
 	if !known {
@@ -48,8 +48,11 @@ func (o commandOptions) run(command string, args []string, home, project string,
 	if o.includeUndetected && command != "share" && command != "unshare" {
 		return usageError{errors.New("--include-undetected is only supported by share and unshare")}
 	}
-	if command == "update" && o.upstream && o.message != "" {
-		return usageError{errors.New("--message cannot be combined with --upstream")}
+	if (o.check || o.all) && command != "update" {
+		return usageError{errors.New("--check and --all are only supported by update")}
+	}
+	if command == "update" && ((o.all && len(args) != 0) || (!o.all && len(args) != 1) || (o.all && !o.upstream && !o.check) || ((o.upstream || o.check) && (o.message != "" || o.messageSet)) || (o.check && o.upstream)) {
+		return usageError{errors.New("invalid update arguments or flag combination")}
 	}
 	encode := json.NewEncoder(out)
 	writeText := func(key, text string) error {
@@ -214,6 +217,42 @@ func (o commandOptions) run(command string, args []string, home, project string,
 		}
 		err = linkErr
 	case "update":
+		if o.check {
+			if o.all {
+				results, checkErr := storage.CheckAllUpstreams()
+				if o.json {
+					return errors.Join(checkErr, encode.Encode(results))
+				}
+				if len(results) == 0 {
+					_, err = fmt.Fprintln(out, "No stored skills to check.")
+				}
+				for _, result := range results {
+					_, writeErr := fmt.Fprintf(out, "%s: %s\n", result.Key, result.State)
+					err = errors.Join(err, writeErr)
+				}
+				return errors.Join(checkErr, err)
+			}
+			result, checkErr := storage.CheckUpstream(name)
+			if o.json {
+				return errors.Join(checkErr, encode.Encode(result))
+			}
+			_, err = fmt.Fprintf(out, "%s: %s\n", result.Key, result.State)
+			return errors.Join(checkErr, err)
+		}
+		if o.all {
+			results, updateErr := storage.UpdateAllFromUpstream()
+			if o.json {
+				return errors.Join(updateErr, encode.Encode(results))
+			}
+			if len(results) == 0 {
+				_, err = fmt.Fprintln(out, "No stored skills to update.")
+			}
+			for _, result := range results {
+				_, writeErr := fmt.Fprintf(out, "%s: %s\n", result.Key, result.Outcome)
+				err = errors.Join(err, writeErr)
+			}
+			return errors.Join(updateErr, err)
+		}
 		if o.upstream {
 			result, updateErr := storage.UpdateFromUpstreamResult(name)
 			if updateErr != nil {

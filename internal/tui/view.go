@@ -9,6 +9,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 
 	"github.com/fxckcode/lazyskill/internal/agents"
+	"github.com/fxckcode/lazyskill/internal/store"
 )
 
 var (
@@ -33,6 +34,7 @@ var helpText = strings.Join([]string{
 	"i                     Import and link the selected skill",
 	"I                     Install skill from Git source",
 	"U                     Update from Git source (upstream)",
+	"C                     Check all Git sources for updates",
 	"n / R / x             Create / rename / delete a stored skill",
 	"y / z                 Duplicate / restore a deleted skill",
 	"e                     Edit the skill in your editor",
@@ -48,7 +50,7 @@ var helpText = strings.Join([]string{
 	"?                     Toggle help (Esc closes it)",
 	"q / Ctrl+C            Quit",
 	"",
-	"Badges: G global · P project · S store · L linked · * dirty",
+	"Badges: G global · P project · S store · L linked · * dirty · ↑ update available",
 }, "\n")
 
 type layout struct {
@@ -205,7 +207,11 @@ func (m *Model) skillRows(width, height int) []string {
 		if m.dirty[skill.StorePath] {
 			dirty = "*"
 		}
-		rows = append(rows, listRow(skill.Name, fmt.Sprintf(" [%s%s] %dL", badges, dirty, linked), width, i == cursor))
+		update := ""
+		if m.updates[storeKey(&skill)].State == store.CheckUpdateAvailable {
+			update = "↑"
+		}
+		rows = append(rows, listRow(skill.Name, fmt.Sprintf(" [%s%s%s] %dL", badges, dirty, update, linked), width, i == cursor))
 	}
 	return rows
 }
@@ -322,6 +328,9 @@ func (m *Model) previewLines() []string {
 	}
 	if skill.InStore {
 		lines = append(lines, "", "Store: "+skill.StorePath)
+		if update := m.updates[storeKey(skill)]; update.State == store.CheckUpdateAvailable {
+			lines = append(lines, fmt.Sprintf("  Update available (%s → %s)", shortCommit(update.CurrentCommit), shortCommit(update.RemoteCommit)))
+		}
 		if m.dirty[skill.StorePath] {
 			lines = append(lines, "Local version: unsaved changes (*) — press u to save local version")
 		} else {

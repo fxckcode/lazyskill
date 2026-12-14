@@ -421,9 +421,18 @@ func (m *Model) installDialog() {
 }
 
 type upstreamResult struct {
-	name   string
-	result store.UpstreamUpdateResult
-	err    error
+	name, key string
+	result    store.UpstreamUpdateResult
+	err       error
+}
+
+type checkUpdatesResult struct {
+	results []store.UpstreamCheckResult
+	err     error
+}
+type batchUpdateResult struct {
+	results []store.UpstreamBatchResult
+	err     error
 }
 
 func shortCommit(hash string) string {
@@ -464,7 +473,7 @@ func (m *Model) upstreamUpdate() tea.Cmd {
 			m.busy = "Updating " + name + " from source"
 			m.previewCmd = func() tea.Msg {
 				result, err := storage.UpdateFromUpstreamResult(key)
-				return upstreamResult{name: name, result: result, err: err}
+				return upstreamResult{name: name, key: key, result: result, err: err}
 			}
 		}
 	})

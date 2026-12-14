@@ -27,6 +27,93 @@ func newTestPaths(t *testing.T) (home, project string, storage *store.Store) {
 	return canonicalTemp(), canonicalTemp(), store.New(filepath.Join(canonicalTemp(), "store"))
 }
 
+func TestCheckUpdatesDisplaysAvailableResult(t *testing.T) {
+	home, project, storage := newTestPaths(t)
+	m := New(home, project, storage)
+	m.Update(checkUpdatesResult{results: []store.UpstreamCheckResult{{Key: "guide", State: store.CheckUpdateAvailable, CurrentCommit: "12345678", RemoteCommit: "abcdefgh"}}})
+	if m.dialog == nil || m.dialog.title != "Source updates" || m.updates["guide"].State != store.CheckUpdateAvailable {
+		t.Fatalf("missing update result: %#v", m.dialog)
+	}
+}
+
+func TestBulkSourceUpdateFlow(t *testing.T) {
+	if testing.Short() {
+		t.Skip("uses a local Git repository")
+	}
+	home, project, storage := newTestPaths(t)
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	upstream := filepath.Join(t.TempDir(), "u")
+	if err := os.MkdirAll(upstream, 0700); err != nil {
+		t.Fatal(err)
+	}
+	git := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", upstream}, args...)...)
+		output, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("local git: %s: %v", output, err)
+		}
+		return strings.TrimSpace(string(output))
+	}
+	git("init")
+	git("config", "user.name", "test")
+	git("config", "user.email", "test@local")
+	writeSkill(t, filepath.Join(upstream, "SKILL.md"), "base\n")
+	git("add", "SKILL.md")
+	git("commit", "-m", "base")
+	base := git("rev-parse", "HEAD")
+	if _, err := storage.CreateSkill("local", ""); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"guide", "dirty"} {
+		if err := storage.InstallFromGit(upstream, "", key); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := storage.InstallFromGit(upstream, base, "pinned"); err != nil {
+		t.Fatal(err)
+	}
+	writeSkill(t, filepath.Join(storage.Path, "dirty", "SKILL.md"), "dirty\n")
+	writeSkill(t, filepath.Join(upstream, "SKILL.md"), "remote\n")
+	git("commit", "-am", "remote")
+	m := testModel(home, project, storage)
+	m.Update(tea.WindowSizeMsg{Width: 110, Height: 30})
+	if len(m.updates) != 0 {
+		t.Fatal("startup checked sources")
+	}
+	press(m, "C")
+	if m.dialog == nil || m.dialog.title != "Source updates" || m.updates["guide"].State != store.CheckUpdateAvailable {
+		t.Fatalf("check: %+v", m.dialog)
+	}
+	m.dialog = nil
+	for i, index := range m.matches {
+		if m.skills[index].Name == "guide" {
+			m.cursor[skillsPane] = i
+		}
+	}
+	m.tabs = 2
+	if rows := strings.Join(m.skillRows(80, 20), "\n"); !strings.Contains(rows, "↑") {
+		t.Fatalf("no update badge: %s", rows)
+	}
+	if lines := strings.Join(m.previewLines(), "\n"); !strings.Contains(lines, "Update available") {
+		t.Fatalf("no update info: %s", lines)
+	}
+	press(m, "C", "1")
+	if m.dialog == nil || m.dialog.title != "Update results" {
+		t.Fatalf("update dialog: %+v", m.dialog)
+	}
+	if _, ok := m.updates["guide"]; ok {
+		t.Fatal("updated skill still marked available")
+	}
+	for key, want := range map[string]string{"guide": "remote\n", "dirty": "dirty\n", "pinned": "base\n"} {
+		data, err := os.ReadFile(filepath.Join(storage.Path, key, "SKILL.md"))
+		if err != nil || string(data) != want {
+			t.Errorf("%s: %q %v", key, data, err)
+		}
+	}
+}
+
 func writeSkill(t *testing.T, path, content string) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {

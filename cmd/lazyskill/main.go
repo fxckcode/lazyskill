@@ -53,6 +53,8 @@ func run(args []string, stdout, stderr io.Writer) error {
 	flags.BoolVar(&opts.fix, "fix", false, "remove broken links into the store")
 	flags.BoolVar(&opts.force, "force", false, "rename or delete despite warnings about potentially dangling links")
 	flags.BoolVar(&opts.upstream, "upstream", false, "update from the installed Git source instead of saving a local version")
+	flags.BoolVar(&opts.check, "check", false, "check Git sources for available updates without modifying the store")
+	flags.BoolVar(&opts.all, "all", false, "apply update or --check to all stored skills")
 	ordered := interspersed(flags, args)
 	flags.Usage = func() {
 		if end := len(ordered) - 1; end >= 0 {
@@ -73,6 +75,11 @@ func run(args []string, stdout, stderr io.Writer) error {
 	if err := flags.Parse(ordered); err != nil {
 		return flagResult(err)
 	}
+	flags.Visit(func(f *flag.Flag) {
+		if f.Name == "message" {
+			opts.messageSet = true
+		}
+	})
 	command := ""
 	var parameters []string
 	if flags.NArg() > 0 {
@@ -81,6 +88,9 @@ func run(args []string, stdout, stderr io.Writer) error {
 	}
 	if opts.includeUndetected && command != "share" && command != "unshare" {
 		return usageError{errors.New("--include-undetected is only supported by share and unshare")}
+	}
+	if (opts.check || opts.all) && command != "update" {
+		return usageError{errors.New("--check and --all are only supported by update")}
 	}
 	if command == "version" {
 		if len(parameters) != 0 {

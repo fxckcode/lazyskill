@@ -37,6 +37,7 @@ type Model struct {
 	matches             []int
 	versions            []store.Version
 	upstream            *store.UpstreamStatus
+	updates             map[string]store.UpstreamCheckResult
 	focus               pane
 	cursor              [paneCount]int
 	scope               string
@@ -69,7 +70,7 @@ type Model struct {
 }
 
 func New(home, project string, storage *store.Store) *Model {
-	return &Model{home: home, project: project, store: storage, scope: agents.Global, loading: true, detect: agents.Detect}
+	return &Model{home: home, project: project, store: storage, scope: agents.Global, loading: true, detect: agents.Detect, updates: make(map[string]store.UpstreamCheckResult)}
 }
 
 func (m *Model) Init() tea.Cmd { return func() tea.Msg { return startScan{} } }
@@ -211,12 +212,80 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		switch msg.result.Outcome {
 		case store.UpstreamUpdated:
+			delete(m.updates, msg.key)
 			m.setStatus(fmt.Sprintf("Updated %s from source (%s → %s)", msg.name, shortCommit(msg.result.PreviousCommit), shortCommit(msg.result.Commit)), nil)
 		case store.UpstreamUpToDate:
+			delete(m.updates, msg.key)
 			m.setStatus(fmt.Sprintf("%s is already up to date (%s)", msg.name, shortCommit(msg.result.Commit)), nil)
 		case store.UpstreamPinned:
 			m.setStatus(fmt.Sprintf("%s is pinned to %s (%s); not updated", msg.name, msg.result.Ref, shortCommit(msg.result.Commit)), nil)
 		}
+		return m, m.refresh()
+	case checkUpdatesResult:
+		m.busy = ""
+		m.updates = make(map[string]store.UpstreamCheckResult, len(msg.results))
+		var lines []string
+		available := 0
+		for _, result := range msg.results {
+			m.updates[result.Key] = result
+			line := fmt.Sprintf("%s: %s", result.Key, result.State)
+			if result.State == store.CheckUpdateAvailable && result.CurrentCommit != "" && result.RemoteCommit != "" {
+				line = fmt.Sprintf("%s: update available (%s → %s)", result.Key, shortCommit(result.CurrentCommit), shortCommit(result.RemoteCommit))
+			}
+			if result.Dirty {
+				line += " [dirty]"
+			}
+			if result.Error != "" {
+				line += " — " + result.Error
+			}
+			lines = append(lines, line)
+			if result.State == store.CheckUpdateAvailable {
+				available++
+			}
+		}
+		if len(lines) == 0 {
+			lines = append(lines, "No stored skills to check.")
+		}
+		m.setStatus(fmt.Sprintf("%d updates available", available), msg.err)
+		options := []dialogOption{}
+		if available > 0 {
+			options = append(options, dialogOption{fmt.Sprintf("Update available skills (%d)", available), func() tea.Cmd {
+				m.busy = "Updating sources"
+				return func() tea.Msg {
+					results, err := m.store.UpdateAllFromUpstream()
+					return batchUpdateResult{results, err}
+				}
+			}})
+		}
+		options = append(options, dialogOption{"Close", func() tea.Cmd { return nil }})
+		m.dialog = &dialog{title: "Source updates", detail: strings.Join(lines, "\n"), options: options}
+		return m, nil
+	case batchUpdateResult:
+		m.busy = ""
+		var lines []string
+		updated, failed := 0, 0
+		for _, result := range msg.results {
+			line := fmt.Sprintf("%s: %s", result.Key, result.Outcome)
+			if result.Outcome == store.BatchUpdated && result.PreviousCommit != "" && result.Commit != "" {
+				line = fmt.Sprintf("%s: updated (%s → %s)", result.Key, shortCommit(result.PreviousCommit), shortCommit(result.Commit))
+			}
+			if result.Error != "" {
+				line += " — " + result.Error
+				failed++
+			}
+			lines = append(lines, line)
+			if result.Outcome == store.BatchUpdated || result.Outcome == store.BatchUpToDate {
+				delete(m.updates, result.Key)
+			}
+			if result.Outcome == store.BatchUpdated {
+				updated++
+			}
+		}
+		if len(lines) == 0 {
+			lines = append(lines, "No stored skills to update.")
+		}
+		m.status, m.failed = fmt.Sprintf("%d updated, %d failed", updated, failed), failed > 0 || msg.err != nil
+		m.dialog = &dialog{title: "Update results", detail: strings.Join(lines, "\n"), options: []dialogOption{{"Close", func() tea.Cmd { return nil }}}}
 		return m, m.refresh()
 	case operationResult:
 		m.busy = ""
@@ -297,7 +366,7 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.dialog != nil {
 			return m, m.handleDialog(msg)
 		}
-		if m.busy != "" && strings.Contains("i u n R x e D S r s c enter I U y z  ", key) {
+		if m.busy != "" && strings.Contains("i u n R x e D S r s c enter I U C y z  ", key) {
 			return m, nil
 		}
 		if m.help {
@@ -423,6 +492,15 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.installDialog()
 		case "U":
 			return m, m.upstreamUpdate()
+		case "C":
+			if m.busy != "" {
+				return m, nil
+			}
+			m.busy = "Checking Git sources"
+			return m, func() tea.Msg {
+				results, err := m.store.CheckAllUpstreamsContext(context.Background())
+				return checkUpdatesResult{results, err}
+			}
 		case "v":
 			skill, version := m.selectedSkill(), m.selectedVersion()
 			if m.origin == versionsPane && skill != nil && version != nil {

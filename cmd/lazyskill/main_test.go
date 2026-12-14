@@ -14,6 +14,91 @@ import (
 	"github.com/fxckcode/lazyskill/internal/store"
 )
 
+func TestUpdateBulkCheckUsage(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	for _, args := range [][]string{{"list", "--check"}, {"version", "--all"}, {"update"}, {"update", "--all"}, {"update", "key", "--all", "--check"}, {"update", "key", "--check", "--message", "x"}} {
+		t.Run(strings.Join(args, "_"), func(t *testing.T) {
+			var usage usageError
+			if err := run(args, io.Discard, io.Discard); !errors.As(err, &usage) {
+				t.Fatalf("expected usage error, got %v", err)
+			}
+		})
+	}
+	var out bytes.Buffer
+	path := filepath.Join(t.TempDir(), "missing")
+	if err := run([]string{"--store", path, "update", "--check", "--all", "--json"}, &out, io.Discard); err != nil || strings.TrimSpace(out.String()) != "[]" {
+		t.Fatalf("check: %q %v", out.String(), err)
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("store created: %v", err)
+	}
+}
+
+func TestUpdateBulkCLIWithLocalSources(t *testing.T) {
+	if testing.Short() {
+		t.Skip("uses local Git repositories")
+	}
+	root := t.TempDir()
+	t.Setenv("HOME", root)
+	t.Setenv("USERPROFILE", root)
+	upstream := filepath.Join(root, "u")
+	if err := os.Mkdir(upstream, 0700); err != nil {
+		t.Fatal(err)
+	}
+	git := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", upstream}, args...)...)
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("local git: %s: %v", output, err)
+		}
+	}
+	git("init")
+	git("config", "user.name", "test")
+	git("config", "user.email", "test@local")
+	file := filepath.Join(upstream, "SKILL.md")
+	if err := os.WriteFile(file, []byte("base\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	git("add", "SKILL.md")
+	git("commit", "-m", "base")
+	storage := store.New(filepath.Join(root, "s"))
+	for _, key := range []string{"guide", "dirty"} {
+		if err := storage.InstallFromGit(upstream, "", key); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(storage.Path, "dirty", "SKILL.md"), []byte("dirty\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file, []byte("remote\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	git("commit", "-am", "remote")
+	base := []string{"--dir", root, "--store", storage.Path}
+	for _, args := range [][]string{{"update", "guide", "--check"}, {"update", "--check", "--all"}, {"update", "--check", "--all", "--json"}} {
+		var out bytes.Buffer
+		if err := run(append(append([]string{}, base...), args...), &out, io.Discard); err != nil || !strings.Contains(out.String(), "update_available") {
+			t.Fatalf("%v: %q %v", args, out.String(), err)
+		}
+	}
+	var out bytes.Buffer
+	err := run(append(append([]string{}, base...), "update", "--upstream", "--all", "--json"), &out, io.Discard)
+	var results []store.UpstreamBatchResult
+	if !errors.Is(err, store.ErrSkillDirty) || json.Unmarshal(out.Bytes(), &results) != nil || len(results) != 2 {
+		t.Fatalf("partial update: %s %v", out.String(), err)
+	}
+	if results[0].Outcome != store.BatchDirty || results[1].Outcome != store.BatchUpdated {
+		t.Fatalf("outcomes: %+v", results)
+	}
+	out.Reset()
+	err = run(append(append([]string{}, base...), "update", "--upstream", "--all"), &out, io.Discard)
+	if !errors.Is(err, store.ErrSkillDirty) || !strings.Contains(out.String(), "up_to_date") {
+		t.Fatalf("partial text: %q %v", out.String(), err)
+	}
+}
+
 func TestCommandHelpUsageAndPartialBulkOutput(t *testing.T) {
 	for command := range commandUsage {
 		for _, flag := range []string{"--help", "-h"} {
