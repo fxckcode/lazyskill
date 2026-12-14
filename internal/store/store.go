@@ -240,6 +240,12 @@ func copyTree(source, target string) error {
 			if err != nil {
 				return err
 			}
+			if !filepath.IsAbs(link) {
+				resolved, err := filepath.EvalSymlinks(filepath.Dir(path) + string(filepath.Separator) + link)
+				if err == nil && !containsPath(source, resolved) {
+					link = resolved
+				}
+			}
 			return os.Symlink(link, dest)
 		}
 		if !info.Mode().IsRegular() {

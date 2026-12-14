@@ -98,6 +98,38 @@ func TestImportPreservesDirectoryPermissions(t *testing.T) {
 	}
 }
 
+func TestImportPreservesRelativeSymlinkTargets(t *testing.T) {
+	root := t.TempDir()
+	s := New(filepath.Join(root, "central", "store"))
+	source := filepath.Join(root, "agent", "guide")
+	sibling := filepath.Join(root, "agent", "shared.txt")
+	writeFile(t, sibling, "sibling asset")
+	writeFile(t, filepath.Join(source, "SKILL.md"), "# Guide")
+	writeFile(t, filepath.Join(source, "assets", "internal.txt"), "internal asset")
+	for name, target := range map[string]string{
+		"external": "../shared.txt",
+		"internal": "assets/internal.txt",
+	} {
+		if err := os.Symlink(target, filepath.Join(source, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.ImportSkill("guide", source, true); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ name, target, body string }{
+		{"external", sibling, "sibling asset"},
+		{"internal", "assets/internal.txt", "internal asset"},
+	} {
+		link := filepath.Join(s.Path, "guide", tc.name)
+		target, err := os.Readlink(link)
+		if err != nil || target != tc.target {
+			t.Errorf("link %s = %q, %v; want %q", tc.name, target, err, tc.target)
+		}
+		assertContent(t, filepath.Join(source, tc.name), tc.body)
+	}
+}
+
 func TestImportShareUpdateDiffAndRestore(t *testing.T) {
 	root := t.TempDir()
 	s := New(filepath.Join(root, "store"))
