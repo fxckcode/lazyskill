@@ -30,29 +30,37 @@ type Model struct {
 	home, project string
 	store         *store.Store
 
-	detected            []agents.DetectedAgent
-	detect              func(string, string) []agents.DetectedAgent
-	showAllAgents       bool
-	skills              []agents.Skill
-	matches             []int
-	versions            []store.Version
-	upstream            *store.UpstreamStatus
-	updates             map[string]store.UpstreamCheckResult
-	focus               pane
-	cursor              [paneCount]int
-	scope               string
-	query               string
-	filter              bool
-	help                bool
-	tabs                int
-	origin              pane
-	dirty               map[string]bool
-	dialog              *dialog
-	loading             bool
-	scanID              int
-	cancel              context.CancelFunc
-	busy                string
-	selectNext          string
+	detected      []agents.DetectedAgent
+	detect        func(string, string) []agents.DetectedAgent
+	showAllAgents bool
+	skills        []agents.Skill
+	matches       []int
+	versions      []store.Version
+	upstream      *store.UpstreamStatus
+	updates       map[string]store.UpstreamCheckResult
+	// provenance is keyed by skill identity and filled by scans, because
+	// computing it reads lockfiles and installed files.
+	provenance map[string]*store.SkillProvenance
+	lockKeys   map[string]string
+	focus      pane
+	cursor     [paneCount]int
+	scope      string
+	query      string
+	filter     bool
+	help       bool
+	tabs       int
+	origin     pane
+	dirty      map[string]bool
+	dialog     *dialog
+	loading    bool
+	scanID     int
+	cancel     context.CancelFunc
+	busy       string
+	selectNext string
+	// selectPath selects the skill installed there after the next scan.
+	selectPath          string
+	hubID               int
+	hubCancel           context.CancelFunc
 	afterScan           func(*Model) tea.Cmd
 	baseHash, baseSkill string
 	previewCmd          tea.Cmd
@@ -127,6 +135,10 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case scheduledScan:
 		m.update(msg.scanResult)
 		return m, tick()
+	case hubResult:
+		if msg.id == m.hubID {
+			return m, msg.apply(m)
+		}
 	case queryResult:
 		if msg.id == m.queryID {
 			m.checking = false
@@ -172,13 +184,19 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					selected = &agents.Skill{InStore: true, StorePath: m.selectNext}
 					m.selectNext = ""
 				}
+				if m.selectPath != "" {
+					if installed := installedAt(msg.skills, m.selectPath); installed != nil {
+						selected = installed
+					}
+					m.selectPath = ""
+				}
 				oldID := ""
 				if selected := m.selectedAgent(); selected != nil {
 					oldID = selected.Agent.ID
 				}
 				m.detected = msg.detected
 				m.selectAgentID(oldID)
-				m.skills, m.dirty = msg.skills, msg.dirty
+				m.skills, m.dirty, m.provenance, m.lockKeys = msg.skills, msg.dirty, msg.provenance, msg.lockKeys
 				m.selectFiltered(selected)
 				if skill := m.selectedSkill(); !msg.periodic || skill == nil || skill.Identity() != identity {
 					offset, hash = 0, ""
@@ -206,6 +224,14 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.dialog = &dialog{title: "Upstream merge conflict · " + msg.name, detail: "Local edits conflicted with upstream; the stored skill was left unchanged.\n\n" + msg.err.Error()}
 			return m, nil
 		}
+		if msg.lockScope != "" && errors.Is(msg.err, store.ErrSkillDirty) {
+			// Edited after the last scan: ask before anything is discarded.
+			m.setStatus("Update from source not applied", msg.err)
+			if skill := m.selectedSkill(); skill != nil && skill.Identity() == msg.identity {
+				m.modifiedLockDialog(*skill, msg.lockScope, msg.lockKey)
+			}
+			return m, m.refresh()
+		}
 		if msg.err != nil {
 			m.setStatus("Update from source failed", msg.err)
 			return m, nil
@@ -213,10 +239,18 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		switch msg.result.Outcome {
 		case store.UpstreamUpdated:
 			delete(m.updates, msg.key)
-			m.setStatus(fmt.Sprintf("Updated %s from source (%s → %s)", msg.name, shortCommit(msg.result.PreviousCommit), shortCommit(msg.result.Commit)), nil)
+			status := fmt.Sprintf("Updated %s from source", msg.name)
+			if msg.result.PreviousCommit != "" || msg.result.Commit != "" {
+				status = fmt.Sprintf("Updated %s from source (%s)", msg.name, commitChange(msg.result.PreviousCommit, msg.result.Commit))
+			}
+			m.setStatus(status, nil)
 		case store.UpstreamUpToDate:
 			delete(m.updates, msg.key)
-			m.setStatus(fmt.Sprintf("%s is already up to date (%s)", msg.name, shortCommit(msg.result.Commit)), nil)
+			status := fmt.Sprintf("%s is already up to date", msg.name)
+			if msg.result.Commit != "" {
+				status = fmt.Sprintf("%s is already up to date (%s)", msg.name, shortCommit(msg.result.Commit))
+			}
+			m.setStatus(status, nil)
 		case store.UpstreamPinned:
 			m.setStatus(fmt.Sprintf("%s is pinned to %s (%s); not updated", msg.name, msg.result.Ref, shortCommit(msg.result.Commit)), nil)
 		}
@@ -225,12 +259,13 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.busy = ""
 		m.updates = make(map[string]store.UpstreamCheckResult, len(msg.results))
 		var lines []string
-		var availableKeys []string
+		var available []store.UpdateTarget
 		for _, result := range msg.results {
-			m.updates[result.Key] = result
-			line := fmt.Sprintf("%s: %s", result.Key, result.State)
+			m.updates[updateKey(result.ManagedBy, result.Key)] = result
+			label := skillLabel(result.Key, result.LockScope)
+			line := fmt.Sprintf("%s: %s", label, result.State)
 			if result.State == store.CheckUpdateAvailable && result.CurrentCommit != "" && result.RemoteCommit != "" {
-				line = fmt.Sprintf("%s: update available (%s → %s)", result.Key, shortCommit(result.CurrentCommit), shortCommit(result.RemoteCommit))
+				line = fmt.Sprintf("%s: update available (%s → %s)", label, shortCommit(result.CurrentCommit), shortCommit(result.RemoteCommit))
 			}
 			if result.Dirty {
 				line += " [dirty]"
@@ -239,21 +274,22 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				line += " — " + result.Error
 			}
 			lines = append(lines, line)
-			if result.State == store.CheckUpdateAvailable {
-				availableKeys = append(availableKeys, result.Key)
+			if result.State == store.CheckUpdateAvailable && result.Error == "" {
+				available = append(available, store.UpdateTarget{Key: result.Key, ManagedBy: result.ManagedBy, LockScope: result.LockScope})
 			}
 		}
 		if len(lines) == 0 {
 			lines = append(lines, "No stored skills to check.")
 		}
-		m.setStatus(fmt.Sprintf("%d updates available", len(availableKeys)), msg.err)
+		m.setStatus(fmt.Sprintf("%d updates available", len(available)), msg.err)
 		options := []dialogOption{}
-		if len(availableKeys) > 0 {
-			keys := append([]string(nil), availableKeys...)
-			options = append(options, dialogOption{fmt.Sprintf("Update available skills (%d)", len(keys)), func() tea.Cmd {
+		if len(available) > 0 {
+			options = append(options, dialogOption{fmt.Sprintf("Update available skills (%d)", len(available)), func() tea.Cmd {
 				m.busy = "Updating sources"
+				storage, home, project := m.store, m.home, m.project
 				return func() tea.Msg {
-					results, err := m.store.UpdateSkillsFromUpstream(keys)
+					// Only the skills confirmed by this check are updated.
+					results, err := storage.UpdateSelectedSources(home, project, available, false)
 					return batchUpdateResult{results, err}
 				}
 			}})
@@ -266,9 +302,10 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		var lines []string
 		updated, failed := 0, 0
 		for _, result := range msg.results {
-			line := fmt.Sprintf("%s: %s", result.Key, result.Outcome)
+			label := skillLabel(result.Key, result.LockScope)
+			line := fmt.Sprintf("%s: %s", label, result.Outcome)
 			if result.Outcome == store.BatchUpdated && result.PreviousCommit != "" && result.Commit != "" {
-				line = fmt.Sprintf("%s: updated (%s → %s)", result.Key, shortCommit(result.PreviousCommit), shortCommit(result.Commit))
+				line = fmt.Sprintf("%s: updated (%s → %s)", label, shortCommit(result.PreviousCommit), shortCommit(result.Commit))
 			}
 			if result.Error != "" {
 				line += " — " + result.Error
@@ -276,7 +313,7 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			lines = append(lines, line)
 			if result.Outcome == store.BatchUpdated || result.Outcome == store.BatchUpToDate {
-				delete(m.updates, result.Key)
+				delete(m.updates, updateKey(result.ManagedBy, result.Key))
 			}
 			if result.Outcome == store.BatchUpdated {
 				updated++
@@ -430,6 +467,9 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.cancel()
 			}
 			m.cancelReads()
+			if m.hubCancel != nil {
+				m.hubCancel()
+			}
 			return m, tea.Quit
 		}
 		if m.dialog != nil {
@@ -568,8 +608,9 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 			m.busy = "Checking Git sources"
+			storage, home, project := m.store, m.home, m.project
 			return m, func() tea.Msg {
-				results, err := m.store.CheckAllUpstreamsContext(context.Background())
+				results, err := storage.CheckAllUpstreamsWithLocksContext(context.Background(), home, project)
 				return checkUpdatesResult{results, err}
 			}
 		case "v":
@@ -732,12 +773,14 @@ func (m *Model) selectedVersion() *store.Version {
 type startScan struct{}
 type refreshTick struct{}
 type scanResult struct {
-	id       int
-	periodic bool
-	skills   []agents.Skill
-	detected []agents.DetectedAgent
-	dirty    map[string]bool
-	err      error
+	id         int
+	periodic   bool
+	skills     []agents.Skill
+	detected   []agents.DetectedAgent
+	dirty      map[string]bool
+	provenance map[string]*store.SkillProvenance
+	lockKeys   map[string]string
+	err        error
 }
 
 type scheduledScan struct{ scanResult }
@@ -768,10 +811,15 @@ func (m *Model) scan(periodic bool) tea.Cmd {
 	}
 	return func() tea.Msg {
 		skills, err := agents.ScanContext(ctx, home, project, storage.Path)
-		result := scanResult{id: id, periodic: periodic, skills: skills, detected: detect(home, project), dirty: make(map[string]bool), err: err}
+		result := scanResult{id: id, periodic: periodic, skills: skills, detected: detect(home, project), dirty: make(map[string]bool), provenance: make(map[string]*store.SkillProvenance, len(skills)), lockKeys: make(map[string]string), err: err}
+		locks := store.LoadLockSnapshot(home, project)
 		for _, skill := range skills {
 			if ctx.Err() != nil {
 				break
+			}
+			result.provenance[skill.Identity()] = locks.ProvenanceFor(home, project, skill)
+			if !skill.InStore {
+				result.lockKeys[skill.Identity()] = locks.LockKey(home, project, skill)
 			}
 			if skill.InStore {
 				changed, err := storage.IsDirtyContext(ctx, storeKey(&skill))
@@ -897,6 +945,47 @@ func storeKey(skill *agents.Skill) string {
 	return filepath.Base(skill.StorePath)
 }
 
+// updateKey keys m.updates: a stored skill by its store key, and a lockfile
+// skill by its lockfile and name.
+func updateKey(managedBy, key string) string {
+	if managedBy == "" || managedBy == store.ManagedByLazyskill {
+		return key
+	}
+	return managedBy + "\x00" + key
+}
+
+func (m *Model) updateKeyFor(skill agents.Skill) string {
+	if skill.InStore {
+		return storeKey(&skill)
+	}
+	if provenance := m.lockedProvenance(skill); provenance != nil {
+		return updateKey(provenance.ManagedBy, m.lockKeys[skill.Identity()])
+	}
+	return ""
+}
+
+// lockedProvenance returns the provenance of a skill a skills lockfile manages,
+// or nil.
+func (m *Model) lockedProvenance(skill agents.Skill) *store.SkillProvenance {
+	provenance := m.provenance[skill.Identity()]
+	if skill.InStore || provenance == nil ||
+		(provenance.ManagedBy != store.ManagedBySkillsProject && provenance.ManagedBy != store.ManagedBySkillsGlobal) {
+		return nil
+	}
+	return provenance
+}
+
+func skillLabel(key, lockScope string) string {
+	if lockScope == "" {
+		return key
+	}
+	return key + " [skills:" + lockScope + "]"
+}
+
+func commitChange(previous, current string) string {
+	return strings.TrimSpace(shortCommit(previous) + " → " + shortCommit(current))
+}
+
 func (m *Model) setStatus(text string, err error) {
 	m.status, m.failed = text, err != nil
 	if err != nil {
@@ -918,16 +1007,10 @@ func (m *Model) importSkill() tea.Cmd {
 		m.setStatus("No installation to import", nil)
 		return nil
 	}
-	source := skill.Installations[0]
-	if m.focus == agentsPane {
-		agent := m.selectedAgent()
-		if agent == nil {
-			return nil
-		}
-		if installation := installationFor(skill, agent.ID, m.scope); installation != nil {
-			source = *installation
-		}
+	if m.focus == agentsPane && m.selectedAgent() == nil {
+		return nil
 	}
+	source := m.importSource(skill)
 	if source.Broken {
 		m.setStatus("Cannot import a broken installation", nil)
 		return nil
@@ -939,8 +1022,33 @@ func (m *Model) importSkill() tea.Cmd {
 			break
 		}
 	}
-	name, storage := skill.Name, m.store
-	return m.perform("Imported "+name, func() error { return storage.ImportSkill(name, source.Path, true, boundary) })
+	name, storage, home, project := skill.Name, m.store, m.home, m.project
+	return m.perform("Imported "+name, func() error {
+		return storage.ImportSkillWithProvenance(name, source.Path, true, home, project, boundary)
+	})
+}
+
+// importSource picks the installation an import adopts: the one of the
+// highlighted agent, or the first one.
+func (m *Model) importSource(skill *agents.Skill) agents.Installation {
+	source := skill.Installations[0]
+	if m.focus == agentsPane {
+		if agent := m.selectedAgent(); agent != nil {
+			if installation := installationFor(skill, agent.ID, m.scope); installation != nil {
+				source = *installation
+			}
+		}
+	}
+	// The skills CLI links agent directories to the copy it keeps, which is the
+	// one that can be adopted.
+	if provenance := m.lockedProvenance(*skill); provenance != nil && source.IsSymlink {
+		for _, installation := range skill.Installations {
+			if !installation.IsSymlink && !installation.Broken && installation.Scope == provenance.LockScope {
+				return installation
+			}
+		}
+	}
+	return source
 }
 
 func installationFor(skill *agents.Skill, agentID, scope string) *agents.Installation {

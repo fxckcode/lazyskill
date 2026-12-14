@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,21 +18,26 @@ import (
 
 type commandOptions struct {
 	json, keepCopy, fix, upstream, force, includeUndetected, check, all, messageSet bool
-	name, ref, description, message, agent, scope                                   string
+	scopeSet, ownerSet                                                              bool
+	name, ref, description, message, agent, scope, target, owner                    string
+	skills                                                                          []string
 }
 
 var commandUsage = map[string]string{
 	"agents": "", "list": "", "show": "<key|path>", "edit": "<key|path>", "version": "",
-	"import": "<path> [--name KEY] [--keep-copy]", "install": "<url> [--name KEY] [--ref REF]",
-	"create": "<key> [--description TEXT]", "rename": "<old-key> <new-key> [--force]", "delete": "<key> [--force]", "duplicate": "<key> <new-key>",
+	"import": "<path> [--name KEY] [--keep-copy]", "search": searchUsage, "find": searchUsage,
+	"install": "<url|owner/repo[@skill]|path> [--skill NAME]... [--ref REF] [--target store|skills] [--name KEY] | --target skills [--scope global|project] [--agent ID|all] [--include-undetected] [--force]",
+	"create":  "<key> [--description TEXT]", "rename": "<old-key> <new-key> [--force]", "delete": "<key> [--force]", "duplicate": "<key> <new-key>",
 	"share": "<key> --agent ID|all [--scope global|project] [--include-undetected]", "unshare": "<key> --agent ID|all [--scope global|project] [--include-undetected]",
-	"update": "[<key> | --all] [--message TEXT | --upstream | --check]", "history": "<key>", "diff": "<key> [<from> [<to>]]",
+	"update": "[<key> | --all] [--message TEXT | --upstream [--force] | --check] [--target store|skills] [--scope global|project]", "history": "<key>", "diff": "<key> [<from> [<to>]]",
 	"checkout": "<key> <commit>", "restore": "<key> <commit>", "doctor": "[--fix]",
 }
 
+const searchUsage = "<query> [--owner OWNER]"
+
 func (o commandOptions) run(command string, args []string, home, project string, storage *store.Store, out, stderr io.Writer) error {
 	arity := map[string][2]int{
-		"agents": {0, 0}, "list": {0, 0}, "show": {1, 1}, "import": {1, 1}, "install": {1, 1}, "create": {1, 1},
+		"agents": {0, 0}, "list": {0, 0}, "show": {1, 1}, "import": {1, 1}, "install": {1, 1}, "search": {1, 100}, "find": {1, 100}, "create": {1, 1},
 		"edit": {1, 1}, "rename": {2, 2}, "delete": {1, 1}, "duplicate": {2, 2}, "share": {1, 1}, "unshare": {1, 1},
 		"update": {0, 1}, "history": {1, 1}, "diff": {1, 3}, "checkout": {2, 2}, "restore": {2, 2}, "doctor": {0, 0},
 	}
@@ -42,11 +48,52 @@ func (o commandOptions) run(command string, args []string, home, project string,
 	if len(args) < limit[0] || len(args) > limit[1] {
 		return usageError{fmt.Errorf("wrong number of arguments for %s (try --help)", command)}
 	}
-	if o.force && command != "rename" && command != "delete" {
-		return usageError{errors.New("--force is only supported by rename and delete")}
+	switch o.target {
+	case "", store.TargetStore, store.TargetSkills:
+	default:
+		return usageError{fmt.Errorf("invalid target %q; choose store or skills", o.target)}
 	}
-	if o.includeUndetected && command != "share" && command != "unshare" {
-		return usageError{errors.New("--include-undetected is only supported by share and unshare")}
+	skillsInstall := command == "install" && o.target == store.TargetSkills
+	if o.force && command != "rename" && command != "delete" && (command != "update" || !o.upstream) && !skillsInstall {
+		return usageError{errors.New("--force is only supported by rename, delete, update --upstream, and install --target skills")}
+	}
+	if o.includeUndetected && command != "share" && command != "unshare" && !skillsInstall {
+		return usageError{errors.New("--include-undetected is only supported by share, unshare, and install --target skills")}
+	}
+	if (o.ownerSet || o.owner != "") && command != "search" && command != "find" {
+		return usageError{errors.New("--owner is only supported by search and find")}
+	}
+	if command == "install" {
+		switch {
+		case skillsInstall && o.name != "":
+			return usageError{errors.New("--name is only supported by install --target store")}
+		case skillsInstall && o.scope != agents.Global && o.scope != agents.Project:
+			return usageError{fmt.Errorf("invalid scope %q; choose global or project", o.scope)}
+		case skillsInstall && o.agent != "" && o.agent != "all":
+			if _, ok := agents.AgentByID(o.agent); !ok {
+				return usageError{fmt.Errorf("unknown agent %q", o.agent)}
+			}
+		case !skillsInstall && (o.scopeSet || o.agent != ""):
+			return usageError{errors.New("--scope and --agent need install --target skills; use share for stored skills")}
+		}
+	}
+	if command == "update" && (o.target != "" || o.scopeSet) {
+		switch {
+		case o.target != "" && (o.all || (!o.upstream && !o.check)):
+			return usageError{errors.New("--target needs update <key> with --upstream or --check")}
+		case o.scopeSet && (o.all || (!o.upstream && !o.check)):
+			return usageError{errors.New("--scope needs update <key> with --upstream or --check")}
+		case o.scopeSet && o.scope != agents.Global && o.scope != agents.Project:
+			return usageError{fmt.Errorf("invalid scope %q; choose global or project", o.scope)}
+		case o.scopeSet && o.target == store.TargetStore:
+			return usageError{errors.New("--scope selects a skills lockfile and cannot be used with --target store")}
+		}
+	}
+	if o.target != "" && command != "install" && command != "update" {
+		return usageError{errors.New("--target is only supported by install and update")}
+	}
+	if len(o.skills) != 0 && command != "install" {
+		return usageError{errors.New("--skill is only supported by install")}
 	}
 	if (o.check || o.all) && command != "update" {
 		return usageError{errors.New("--check and --all are only supported by update")}
@@ -68,6 +115,8 @@ func (o commandOptions) run(command string, args []string, home, project string,
 	}
 	var err error
 	switch command {
+	case "search", "find":
+		return o.search(strings.Join(args, " "), out)
 	case "agents":
 		detected := agents.Detect(home, project)
 		if o.json {
@@ -101,10 +150,22 @@ func (o commandOptions) run(command string, args []string, home, project string,
 		if err != nil {
 			return err
 		}
-		if o.json {
-			return encode.Encode(skills)
+		locks := store.LoadLockSnapshot(home, project)
+		if err := printLockWarnings(stderr, locks); err != nil {
+			return err
 		}
-		return printSkills(out, skills)
+		provenance := make([]*store.SkillProvenance, len(skills))
+		for i, skill := range skills {
+			provenance[i] = locks.ProvenanceFor(home, project, skill)
+		}
+		if o.json {
+			reports := make([]skillReport, len(skills))
+			for i, skill := range skills {
+				reports[i] = skillReport{skill, provenance[i]}
+			}
+			return encode.Encode(reports)
+		}
+		return printSkills(out, skills, provenance)
 	case "show", "edit":
 		var skill agents.Skill
 		if filepath.IsAbs(name) || filepath.Base(name) != name {
@@ -121,7 +182,11 @@ func (o commandOptions) run(command string, args []string, home, project string,
 		}
 		if command == "show" {
 			if o.json {
-				return encode.Encode(skill)
+				locks := store.LoadLockSnapshot(home, project)
+				if err := printLockWarnings(stderr, locks); err != nil {
+					return err
+				}
+				return encode.Encode(skillReport{skill, locks.ProvenanceFor(home, project, skill)})
 			}
 			return writeText("content", skill.Content)
 		}
@@ -157,13 +222,20 @@ func (o commandOptions) run(command string, args []string, home, project string,
 				return errors.New("source is outside the project and home; use --keep-copy to import without changing it")
 			}
 		}
-		err = storage.ImportSkill(name, args[0], !o.keepCopy, boundary...)
+		err = storage.ImportSkillWithProvenance(name, args[0], !o.keepCopy, home, project, boundary...)
 	case "install":
-		name = o.name
-		if name == "" {
-			name = strings.TrimSuffix(filepath.Base(strings.TrimSuffix(args[0], "/")), ".git")
+		if strings.TrimSpace(args[0]) == "" {
+			return usageError{errors.New("missing skill source")}
 		}
-		err = storage.InstallFromGit(args[0], o.ref, name)
+		if skillsInstall {
+			return o.installSkills(args[0], home, project, out)
+		}
+		installed, installErr := storage.InstallSkillsFromSource(context.Background(), args[0], store.InstallOptions{Ref: o.ref, Name: o.name, Skills: o.skills})
+		keys := make([]string, len(installed))
+		for i, result := range installed {
+			keys[i] = result.Key
+		}
+		name, err = strings.Join(keys, ", "), installErr
 	case "create":
 		path, err := storage.CreateSkill(name, o.description)
 		if err != nil {
@@ -217,30 +289,32 @@ func (o commandOptions) run(command string, args []string, home, project string,
 		}
 		err = linkErr
 	case "update":
-		if o.check {
-			if o.all {
-				results, checkErr := storage.CheckAllUpstreams()
-				if o.json {
-					return errors.Join(checkErr, encode.Encode(results))
-				}
-				if len(results) == 0 {
-					_, err = fmt.Fprintln(out, "No stored skills to check.")
-				}
-				for _, result := range results {
-					_, writeErr := fmt.Fprintf(out, "%s: %s\n", result.Key, result.State)
-					err = errors.Join(err, writeErr)
-				}
-				return errors.Join(checkErr, err)
+		switch {
+		case o.check && o.all:
+			results, checkErr := storage.CheckAllUpstreamsWithLocksContext(context.Background(), home, project)
+			if o.json {
+				return errors.Join(checkErr, encode.Encode(results))
 			}
-			result, checkErr := storage.CheckUpstream(name)
+			if len(results) == 0 {
+				_, err = fmt.Fprintln(out, "No stored skills to check.")
+			}
+			for _, result := range results {
+				err = errors.Join(err, printCheck(out, result))
+			}
+			return errors.Join(checkErr, err)
+		case o.check:
+			result, checkErr := checkUpdate(storage, home, project, name, o.selector())
+			if errors.Is(checkErr, store.ErrAmbiguousTarget) {
+				return usageError{checkErr}
+			}
 			if o.json {
 				return errors.Join(checkErr, encode.Encode(result))
 			}
-			_, err = fmt.Fprintf(out, "%s: %s\n", result.Key, result.State)
-			return errors.Join(checkErr, err)
-		}
-		if o.all {
-			results, updateErr := storage.UpdateAllFromUpstream()
+			return errors.Join(checkErr, printCheck(out, result))
+		case o.all:
+			targets, targetErr := storage.AllUpdateTargets(home, project)
+			results, updateErr := storage.UpdateSelectedSources(home, project, targets, o.force)
+			updateErr = errors.Join(targetErr, updateErr)
 			if o.json {
 				return errors.Join(updateErr, encode.Encode(results))
 			}
@@ -248,13 +322,15 @@ func (o commandOptions) run(command string, args []string, home, project string,
 				_, err = fmt.Fprintln(out, "No stored skills to update.")
 			}
 			for _, result := range results {
-				_, writeErr := fmt.Fprintf(out, "%s: %s\n", result.Key, result.Outcome)
+				_, writeErr := fmt.Fprintf(out, "%s: %s%s\n", singleLine(result.Key), result.Outcome, lockTag(result.LockScope))
 				err = errors.Join(err, writeErr)
 			}
 			return errors.Join(updateErr, err)
-		}
-		if o.upstream {
-			result, updateErr := storage.UpdateFromUpstreamResult(name)
+		case o.upstream:
+			result, updateErr := updateFromSource(storage, home, project, name, o.force, o.selector())
+			if errors.Is(updateErr, store.ErrAmbiguousTarget) {
+				return usageError{updateErr}
+			}
 			if updateErr != nil {
 				return updateErr
 			}
@@ -263,14 +339,19 @@ func (o commandOptions) run(command string, args []string, home, project string,
 			}
 			switch result.Outcome {
 			case store.UpstreamUpdated:
-				_, err = fmt.Fprintf(out, "Updated %s from source (%s -> %s)\n", name, shortHash(result.PreviousCommit), shortHash(result.Commit))
+				// An installation may not record the commit it came from.
+				change := shortHash(result.Commit)
+				if result.PreviousCommit != "" {
+					change = shortHash(result.PreviousCommit) + " -> " + change
+				}
+				_, err = fmt.Fprintf(out, "Updated %s from source%s\n", name, commitNote(change))
 			case store.UpstreamUpToDate:
-				_, err = fmt.Fprintf(out, "%s is already up to date (%s)\n", name, shortHash(result.Commit))
+				_, err = fmt.Fprintf(out, "%s is already up to date%s\n", name, commitNote(shortHash(result.Commit)))
 			case store.UpstreamPinned:
 				_, err = fmt.Fprintf(out, "%s is pinned to %s (%s); not updated\n", name, result.Ref, shortHash(result.Commit))
 			}
 			return err
-		} else {
+		default:
 			err = storage.UpdateSkill(name, o.message)
 		}
 	case "history":
@@ -347,6 +428,156 @@ func (o commandOptions) run(command string, args []string, home, project string,
 		return err
 	}
 	return writeText("result", command+" "+name+": ok")
+}
+
+// commitNote is empty for sources without commits, such as well-known indexes.
+func commitNote(change string) string {
+	if change == "" {
+		return ""
+	}
+	return " (" + change + ")"
+}
+
+func (o commandOptions) selector() store.UpdateSelector {
+	selector := store.UpdateSelector{Owner: o.target}
+	if o.scopeSet {
+		selector.Scope = o.scope
+	}
+	return selector
+}
+
+// search only reads: it creates neither the store nor any lockfile.
+func (o commandOptions) search(query string, out io.Writer) error {
+	if o.ownerSet && strings.TrimSpace(o.owner) == "" {
+		return usageError{errors.New("--owner needs a GitHub owner")}
+	}
+	result, err := store.SearchSkills(context.Background(), query, o.owner)
+	if errors.Is(err, store.ErrInvalidSearch) {
+		return usageError{err}
+	}
+	if err != nil {
+		return err
+	}
+	if o.json {
+		return json.NewEncoder(out).Encode(result)
+	}
+	if len(result.Skills) == 0 {
+		_, err = fmt.Fprintf(out, "No skills found for %q\n", result.Query)
+		return err
+	}
+	table := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(table, "Name\tSource\tInstalls")
+	for _, skill := range result.Skills {
+		fmt.Fprintf(table, "%s\t%s\t%d\n", singleLine(skill.Name), singleLine(skill.Source), skill.Installs)
+	}
+	if err := table.Flush(); err != nil {
+		return err
+	}
+	_, err = fmt.Fprintln(out, "\nInstall with: lazyskill install <source> --skill <name>")
+	return err
+}
+
+// installSkills installs for the skills CLI, without touching the store.
+func (o commandOptions) installSkills(source, home, project string, out io.Writer) error {
+	opts := store.SkillsInstallOptions{
+		Home: home, Project: project, Scope: o.scope, Ref: o.ref, Skills: o.skills,
+		IncludeUndetected: o.includeUndetected, Force: o.force,
+	}
+	if o.agent != "" {
+		opts.Agents = []string{o.agent}
+	}
+	results, installErr := store.InstallToSkillsLock(context.Background(), source, opts)
+	if len(results) == 0 {
+		return installErr
+	}
+	if o.json {
+		return errors.Join(installErr, json.NewEncoder(out).Encode(results))
+	}
+	var err error
+	for _, result := range results {
+		_, writeErr := fmt.Fprintf(out, "Installed %s [skills:%s] (%s)\n", singleLine(result.Name), result.Scope, result.Path)
+		err = errors.Join(err, writeErr)
+		for _, link := range result.Agents {
+			line := fmt.Sprintf("  %s: %s (%s)", link.Agent, link.Status, link.Path)
+			switch {
+			case link.Error != "":
+				line = fmt.Sprintf("  %s: error (%s) (%s)", link.Agent, singleLine(link.Error), link.Path)
+			case link.Status == "kept":
+				line += "; use --force to replace it"
+			case link.Status == "copied":
+				line += "; links are unavailable, install again to refresh this copy"
+			}
+			_, writeErr := fmt.Fprintln(out, line)
+			err = errors.Join(err, writeErr)
+		}
+	}
+	return errors.Join(installErr, err)
+}
+
+// checkUpdate checks a stored skill, or the lockfile skill of that name when the
+// store does not own it.
+func checkUpdate(storage *store.Store, home, project, name string, selector store.UpdateSelector) (store.UpstreamCheckResult, error) {
+	target, err := storage.ResolveUpdateTarget(home, project, name, selector)
+	if err != nil && !errors.Is(err, store.ErrInvalidSkillName) {
+		return store.UpstreamCheckResult{Key: name, State: store.CheckError, Error: err.Error()}, err
+	}
+	if target.LockScope != "" {
+		return store.CheckLockedSkill(context.Background(), home, project, target.LockScope, target.Key)
+	}
+	return storage.CheckUpstream(target.Key)
+}
+
+// updateFromSource updates a stored skill, or the lockfile skill of that name
+// when the store does not own it.
+func updateFromSource(storage *store.Store, home, project, name string, force bool, selector store.UpdateSelector) (store.UpstreamUpdateResult, error) {
+	target, err := storage.ResolveUpdateTarget(home, project, name, selector)
+	if err != nil {
+		return store.UpstreamUpdateResult{}, err
+	}
+	if target.LockScope == "" {
+		return storage.UpdateFromUpstreamResult(target.Key)
+	}
+	result, err := store.UpdateLockedSkill(home, project, target.LockScope, target.Key, force)
+	if errors.Is(err, store.ErrSkillDirty) {
+		err = fmt.Errorf("%w; use --force to overwrite it, or import it to keep the edits", err)
+	}
+	return result, err
+}
+
+func lockTag(scope string) string {
+	if scope == "" {
+		return ""
+	}
+	return " [skills:" + scope + "]"
+}
+
+func printCheck(out io.Writer, result store.UpstreamCheckResult) error {
+	line := fmt.Sprintf("%s: %s%s", singleLine(result.Key), result.State, lockTag(result.LockScope))
+	if result.Dirty {
+		line += " [dirty]"
+	}
+	if result.CompareURL != "" {
+		line += "\n  Compare: " + result.CompareURL
+	}
+	_, err := fmt.Fprintln(out, line)
+	return err
+}
+
+// skillReport is the JSON form of a skill in list and show.
+type skillReport struct {
+	agents.Skill
+	Provenance *store.SkillProvenance `json:",omitempty"`
+}
+
+func printLockWarnings(stderr io.Writer, locks store.LockSnapshot) error {
+	for _, lockErr := range []error{locks.GlobalErr, locks.LocalErr} {
+		if lockErr != nil {
+			if _, err := fmt.Fprintf(stderr, "lockfile: %v\n", lockErr); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func under(root, path string) bool {

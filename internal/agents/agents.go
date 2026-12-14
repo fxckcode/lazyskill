@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/fxckcode/lazyskill/internal/skillslock"
 	"gopkg.in/yaml.v3"
 )
 
@@ -86,6 +87,24 @@ type Skill struct {
 	InStore                    bool
 	StorePath                  string
 	Installations              []Installation
+	Version                    string `json:",omitempty"`
+}
+
+// CanonicalSkillsDir returns the .agents/skills directory of a scope, where the
+// skills CLI keeps the files of the skills it links into agent directories. It
+// returns "" when the scope or its base directory is unknown.
+func CanonicalSkillsDir(homeDir, projectDir, scope string) string {
+	base := ""
+	switch scope {
+	case Global:
+		base = homeDir
+	case Project:
+		base = projectDir
+	}
+	if base == "" {
+		return ""
+	}
+	return filepath.Join(base, ".agents", "skills")
 }
 
 func (s Skill) Identity() string {
@@ -127,7 +146,7 @@ func canonicalPath(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	resolved, err := filepath.EvalSymlinks(path)
+	resolved, err := skillslock.ResolveReal(path)
 	if err == nil || !errors.Is(err, os.ErrNotExist) {
 		return resolved, err
 	}
@@ -157,21 +176,14 @@ func ScanContext(ctx context.Context, homeDir, projectDir, storeDir string) ([]S
 	localSkills := make(map[localIdentity]*Skill)
 	storeRoot := ""
 	if storeDir != "" {
-		resolved, err := filepath.EvalSymlinks(storeDir)
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
+		resolved, err := skillslock.ResolveReal(storeDir)
+		if errors.Is(err, os.ErrNotExist) {
+			resolved, err = filepath.Abs(storeDir)
+		}
+		if err != nil {
 			return nil, err
 		}
-		if err == nil {
-			storeRoot, err = filepath.Abs(resolved)
-			if err != nil {
-				return nil, err
-			}
-		} else {
-			storeRoot, err = filepath.Abs(storeDir)
-			if err != nil {
-				return nil, err
-			}
-		}
+		storeRoot = resolved
 	}
 
 	collect := func(dir, agentID, scope string) error {
@@ -226,23 +238,21 @@ func ScanContext(ctx context.Context, homeDir, projectDir, storeDir string) ([]S
 				recordBroken(err)
 				continue
 			}
-			if info.Mode()&os.ModeSymlink != 0 {
+			// Windows junctions, which the skills CLI creates, count as symlinks.
+			target, isLink, err := skillslock.ReadLinkIfLink(info, path)
+			if isLink {
 				installation.IsSymlink = true
-				installation.SymlinkTarget, err = os.Readlink(path)
+				installation.SymlinkTarget = target
 				if err != nil {
 					recordBroken(err)
 					continue
 				}
-				resolved, err := filepath.EvalSymlinks(path)
+				resolved, err := skillslock.ResolveReal(path)
 				if err != nil {
 					recordBroken(err)
 					continue
 				}
 				if storeRoot != "" {
-					resolved, err = filepath.Abs(resolved)
-					if err != nil {
-						return err
-					}
 					linkedKey = StoreKeyForTarget(storeRoot, resolved)
 					installation.PointsToStore = linkedKey != "" && storedByKey[linkedKey] != nil
 				}
@@ -282,9 +292,9 @@ func ScanContext(ctx context.Context, homeDir, projectDir, storeDir string) ([]S
 				recordBroken(err)
 				continue
 			}
-			name, description := metadata(content, fallback)
+			name, description, version := metadata(content, fallback)
 			if agentID == "" {
-				skill := &Skill{Name: name, Description: description, Content: string(content), InStore: true, StorePath: path}
+				skill := &Skill{Name: name, Description: description, Version: version, Content: string(content), InStore: true, StorePath: path}
 				storedByKey[entry.Name()] = skill
 				storedByName[name] = append(storedByName[name], skill)
 				skills = append(skills, skill)
@@ -295,7 +305,7 @@ func ScanContext(ctx context.Context, homeDir, projectDir, storeDir string) ([]S
 				key := localIdentity{name, string(content)}
 				skill = localSkills[key]
 				if skill == nil {
-					skill = &Skill{Name: name, Description: description, Content: string(content)}
+					skill = &Skill{Name: name, Description: description, Version: version, Content: string(content)}
 					localSkills[key] = skill
 					skills = append(skills, skill)
 				}
@@ -352,29 +362,54 @@ func ReadSkillPath(path string) (Skill, error) {
 	if err != nil {
 		return Skill{}, err
 	}
-	name, description := metadata(content, fallback)
-	return Skill{Name: name, Description: description, Content: string(content), Installations: []Installation{{Path: abs}}}, nil
+	name, description, version := metadata(content, fallback)
+	return Skill{Name: name, Description: description, Version: version, Content: string(content), Installations: []Installation{{Path: abs}}}, nil
 }
 
-func metadata(content []byte, fallback string) (string, string) {
+func metadata(content []byte, fallback string) (name, description, version string) {
 	lines := bytes.Split(content, []byte("\n"))
 	if !bytes.Equal(bytes.TrimSpace(lines[0]), []byte("---")) {
-		return fallback, ""
+		return fallback, "", ""
 	}
 	for i := 1; i < len(lines); i++ {
 		if string(bytes.TrimRight(lines[i], "\r \t")) == "---" {
+			// Version fields are decoded as nodes so that an unexpected shape
+			// never hides the name, and "1.0" keeps its spelling.
 			var fields struct {
 				Name        string
 				Description string
+				Version     yaml.Node
+				Metadata    yaml.Node
 			}
 			if yaml.Unmarshal(bytes.Join(lines[1:i], []byte("\n")), &fields) == nil {
-				if name := strings.TrimSpace(fields.Name); name != "" {
-					return name, fields.Description
+				if version = scalarVersion(&fields.Version); version == "" {
+					var nested struct{ Version yaml.Node }
+					if fields.Metadata.Decode(&nested) == nil {
+						version = scalarVersion(&nested.Version)
+					}
 				}
-				return fallback, fields.Description
+				if name := strings.TrimSpace(fields.Name); name != "" {
+					return name, fields.Description, version
+				}
+				return fallback, fields.Description, version
 			}
 			break
 		}
 	}
-	return fallback, ""
+	return fallback, "", ""
+}
+
+// scalarVersion returns the text of a string or number node, and "" otherwise.
+func scalarVersion(node *yaml.Node) string {
+	if node.Kind == yaml.AliasNode {
+		node = node.Alias
+	}
+	if node == nil || node.Kind != yaml.ScalarNode {
+		return ""
+	}
+	switch node.ShortTag() {
+	case "!!null", "!!bool":
+		return ""
+	}
+	return strings.TrimSpace(node.Value)
 }

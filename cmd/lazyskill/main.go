@@ -45,16 +45,27 @@ func run(args []string, stdout, stderr io.Writer) error {
 	flags.BoolVar(&opts.json, "json", false, "emit structured JSON")
 	flags.StringVar(&opts.name, "name", "", "store key for import/install")
 	flags.StringVar(&opts.ref, "ref", "", "Git branch, tag or commit to install")
+	flags.Func("skill", "skill to install from a source with several skills (repeat or separate with commas)", func(value string) error {
+		for _, name := range strings.Split(value, ",") {
+			if name = strings.TrimSpace(name); name == "" {
+				return errors.New("missing skill name")
+			}
+			opts.skills = append(opts.skills, name)
+		}
+		return nil
+	})
+	flags.StringVar(&opts.target, "target", "", "install: store (default) or skills; update --upstream and --check: which owner of a shared name")
+	flags.StringVar(&opts.owner, "owner", "", "limit search to the skills of a GitHub owner")
 	flags.StringVar(&opts.description, "description", "", "description for create")
 	flags.StringVar(&opts.message, "message", "", "commit message when saving a local version")
 	flags.StringVar(&opts.agent, "agent", "", "target agent ID or all")
-	flags.StringVar(&opts.scope, "scope", agents.Global, "sharing scope (global or project)")
+	flags.StringVar(&opts.scope, "scope", agents.Global, "sharing or skills install scope (global or project)")
 	flags.BoolVar(&opts.keepCopy, "keep-copy", false, "do not replace the imported source with a link")
 	flags.BoolVar(&opts.fix, "fix", false, "remove broken links into the store")
-	flags.BoolVar(&opts.force, "force", false, "rename or delete despite warnings about potentially dangling links")
+	flags.BoolVar(&opts.force, "force", false, "rename or delete despite warnings about potentially dangling links; with update --upstream, overwrite locally modified lockfile skills; with install --target skills, replace existing skills")
 	flags.BoolVar(&opts.upstream, "upstream", false, "update from the installed Git source instead of saving a local version")
 	flags.BoolVar(&opts.check, "check", false, "check Git sources for available updates without modifying the store")
-	flags.BoolVar(&opts.all, "all", false, "apply update or --check to all stored skills")
+	flags.BoolVar(&opts.all, "all", false, "apply update or --check to all stored and lockfile skills")
 	ordered := interspersed(flags, args)
 	flags.Usage = func() {
 		if end := len(ordered) - 1; end >= 0 {
@@ -69,15 +80,20 @@ func run(args []string, stdout, stderr io.Writer) error {
 			}
 		}
 		fmt.Fprintln(flags.Output(), "Usage: lazyskill [flags] [command [arguments]]")
-		fmt.Fprintln(flags.Output(), "Commands: agents, list, show, import, install, create, edit, rename, delete, duplicate, share, unshare, update, history, diff, checkout, restore, doctor, version")
+		fmt.Fprintln(flags.Output(), "Commands: agents, list, show, search, find, import, install, create, edit, rename, delete, duplicate, share, unshare, update, history, diff, checkout, restore, doctor, version")
 		flags.PrintDefaults()
 	}
 	if err := flags.Parse(ordered); err != nil {
 		return flagResult(err)
 	}
 	flags.Visit(func(f *flag.Flag) {
-		if f.Name == "message" {
+		switch f.Name {
+		case "message":
 			opts.messageSet = true
+		case "scope":
+			opts.scopeSet = true
+		case "owner":
+			opts.ownerSet = true
 		}
 	})
 	command := ""
@@ -86,8 +102,11 @@ func run(args []string, stdout, stderr io.Writer) error {
 		command = flags.Arg(0)
 		parameters = flags.Args()[1:]
 	}
-	if opts.includeUndetected && command != "share" && command != "unshare" {
-		return usageError{errors.New("--include-undetected is only supported by share and unshare")}
+	if opts.includeUndetected && command != "share" && command != "unshare" && command != "install" {
+		return usageError{errors.New("--include-undetected is only supported by share, unshare, and install --target skills")}
+	}
+	if len(opts.skills) != 0 && command != "install" {
+		return usageError{errors.New("--skill is only supported by install")}
 	}
 	if (opts.check || opts.all) && command != "update" {
 		return usageError{errors.New("--check and --all are only supported by update")}
@@ -175,10 +194,11 @@ func flagResult(err error) error {
 	return usageError{err}
 }
 
-func printSkills(out io.Writer, skills []agents.Skill) error {
+// printSkills writes the list table. provenance is parallel to skills.
+func printSkills(out io.Writer, skills []agents.Skill, provenance []*store.SkillProvenance) error {
 	table := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
 	fmt.Fprintln(table, "Name\tStore\tScopes\tAgents")
-	for _, skill := range skills {
+	for i, skill := range skills {
 		inStore := "no"
 		if skill.InStore {
 			inStore = "yes"
@@ -199,15 +219,31 @@ func printSkills(out io.Writer, skills []agents.Skill) error {
 				agentNames = append(agentNames, agent.Name)
 			}
 		}
-		name := strings.Map(func(r rune) rune {
-			if unicode.IsControl(r) {
-				return ' '
-			}
-			return r
-		}, ansi.Strip(skill.Name))
-		fmt.Fprintf(table, "%s\t%s\t%s\t%s\n", name, inStore, joinOrDash(scopeNames), joinOrDash(agentNames))
+		row := []string{singleLine(skill.Name), inStore, joinOrDash(scopeNames), joinOrDash(agentNames)}
+		// Optional notes follow the last column, so the table keeps its shape.
+		var notes []string
+		if version := provenance[i].Version; version != "" {
+			notes = append(notes, "[v"+strings.TrimPrefix(singleLine(version), "v")+"]")
+		}
+		if scope := provenance[i].LockScope; scope != "" {
+			notes = append(notes, "[skills:"+scope+"]")
+		}
+		if len(notes) != 0 {
+			row = append(row, strings.Join(notes, " "))
+		}
+		fmt.Fprintln(table, strings.Join(row, "\t"))
 	}
 	return table.Flush()
+}
+
+// singleLine removes terminal sequences and control characters from file text.
+func singleLine(text string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return ' '
+		}
+		return r
+	}, ansi.Strip(text))
 }
 
 func joinOrDash(names []string) string {

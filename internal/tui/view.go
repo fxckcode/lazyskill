@@ -9,6 +9,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 
 	"github.com/fxckcode/lazyskill/internal/agents"
+	"github.com/fxckcode/lazyskill/internal/skillslock"
 	"github.com/fxckcode/lazyskill/internal/store"
 )
 
@@ -33,10 +34,14 @@ var helpText = strings.Join([]string{
 	"a                     Toggle all supported agents",
 	"Space / s             Toggle agent sharing or open guided sharing",
 	"S                     Open guided share or unshare menu",
-	"i                     Import and link the selected skill",
-	"I                     Install skill from Git source",
-	"U                     Update from Git source (upstream)",
-	"C                     Check all Git sources for updates",
+	"i                     Import (adopt) and link the selected skill",
+	"I                     Install Hub: skills.sh search, URL, or path (also in m)",
+	"  Space / a           Toggle one / all skills in the Hub list",
+	"  Destination         lazyskill store or skills lockfile",
+	"  Esc                 Back one step; cancel a search or install",
+	"U                     Update from source (store or lockfile)",
+	"  Local edits         Adopt into the store, or Overwrite",
+	"C                     Check store and lockfile sources",
 	"n / R / x             Create / rename / delete a stored skill",
 	"y / z                 Duplicate / restore a deleted skill",
 	"e                     Edit the skill in your editor",
@@ -52,7 +57,8 @@ var helpText = strings.Join([]string{
 	"?                     Toggle help (Esc closes it)",
 	"q / Ctrl+C            Quit",
 	"",
-	"Badges: G global · P project · S store · L linked · * dirty · ↑ update available",
+	"Badges: G global · P project · S store · L linked · * dirty",
+	"Kg / Kp skills lockfile (global / project) · ↑ update available",
 }, "\n")
 
 type layout struct {
@@ -93,14 +99,32 @@ func (m *Model) View() string {
 				optionStart, optionEnd = window(d.selected, len(d.options), max(1, maxRows-4))
 			}
 			for i := optionStart; i < optionEnd; i++ {
-				o := d.options[i]
-				row := fmt.Sprintf("  %d. %s", i+1, o.label)
+				prefix := fmt.Sprintf("%d. ", i+1)
+				if d.marks != nil {
+					prefix = "[ ] "
+					if d.marks[i] {
+						prefix = "[x] "
+					}
+				}
+				note := ""
+				if i < len(d.notes) {
+					note = d.notes[i]
+				}
+				label := prefix + clip(d.options[i].label, width-6-ansi.StringWidth(prefix+note)) + note
+				row := "  " + label
 				if i == d.selected {
-					row = selection.Render(fmt.Sprintf("› %d. %s", i+1, o.label))
+					row = selection.Render("› " + label)
 				}
 				optLines = append(optLines, clip(row, width-4))
 			}
-			optLines = append(optLines, "", clip("j/k move · J/K scroll · Enter select · 1-9 pick · Esc cancel", width-4))
+			hint := "j/k move · J/K scroll · Enter select · 1-9 pick · Esc cancel"
+			if d.back != nil {
+				hint = "j/k move · J/K scroll · Enter select · 1-9 pick · Esc back"
+			}
+			if d.hint != "" {
+				hint = d.hint
+			}
+			optLines = append(optLines, "", clip(hint, width-4))
 			if len(detailLines)+len(optLines) > maxRows {
 				detailRows := max(1, maxRows-len(optLines))
 				start := max(0, min(d.offset, max(0, len(detailLines)-detailRows)))
@@ -111,10 +135,18 @@ func (m *Model) View() string {
 		} else {
 			lines = wrap(d.detail, width-4)
 			if d.submit != nil && !d.confirm {
-				lines = append(lines, clip("> "+inline(d.text)+"▏", width-4), "", "Enter confirm · Esc cancel · Ctrl+U clear")
+				hint := "Enter confirm · Esc cancel · Ctrl+U clear"
+				if d.back != nil {
+					hint = "Enter confirm · Esc back · Ctrl+U clear"
+				}
+				lines = append(lines, clip("> "+inline(d.text)+"▏", width-4), "", hint)
 			}
 			if d.submit == nil {
-				lines = append(lines, "", "j/k or Page Up/Down · Esc close")
+				hint := "j/k or Page Up/Down · Esc close"
+				if d.hint != "" {
+					hint = d.hint
+				}
+				lines = append(lines, "", hint)
 			}
 			start := min(d.offset, max(0, len(lines)-min(len(lines), maxRows)))
 			lines = lines[start:]
@@ -157,7 +189,7 @@ func (m *Model) View() string {
 	lines := m.previewLines()
 	offset := min(m.previewOffset, max(0, len(lines)-m.previewRows()))
 	right := box(title, lines[offset:], l.right, l.body, m.focus == previewPane)
-	hints := "lazyskill · m actions · ? help · a agents · s/S share · u save · U update · C check · q quit"
+	hints := "lazyskill · m actions · ? help · I install · s/S share · u save · U update · C check · q quit"
 	status := m.status
 	if status == "" {
 		status = "Ready · " + m.project
@@ -236,7 +268,7 @@ func (m *Model) skillRows(width, height int) []string {
 		if !m.loading && m.query != "" && height > 1 {
 			rows = append(rows, faint.Render(clip("Esc to clear filter", width)))
 		} else if !m.loading && m.query == "" && len(m.skills) == 0 {
-			for _, line := range []string{"n  Create a skill", "I  Install from Git", "m  Actions menu"} {
+			for _, line := range []string{"n  Create a skill", "I  Install Hub", "m  Actions menu"} {
 				if len(rows) < height {
 					rows = append(rows, faint.Render(clip(line, width)))
 				}
@@ -250,12 +282,16 @@ func (m *Model) skillRows(width, height int) []string {
 	for i := start; i < end; i++ {
 		skill := m.skills[m.matches[i]]
 		badges, linked := skillBadges(skill)
+		// Kg and Kp mark a skill the global or project skills lockfile manages.
+		if provenance := m.lockedProvenance(skill); provenance != nil {
+			badges += "K" + provenance.LockScope[:1]
+		}
 		dirty := ""
 		if m.dirty[skill.StorePath] {
 			dirty = "*"
 		}
 		update := ""
-		if m.updates[storeKey(&skill)].State == store.CheckUpdateAvailable {
+		if m.updates[m.updateKeyFor(skill)].State == store.CheckUpdateAvailable {
 			update = "↑"
 		}
 		rows = append(rows, listRow(skill.Name, fmt.Sprintf(" [%s%s%s] %dL", badges, dirty, update, linked), width, i == cursor))
@@ -369,7 +405,7 @@ func (m *Model) previewLines() []string {
 			"No skill selected",
 			"Get started:",
 			"  n  Create a new skill in the central store",
-			"  I  Install a skill from a Git repository",
+			"  I  Install Hub: search skills.sh, or add a URL or path",
 			"  m  Open contextual actions menu",
 			"  r  Rescan agent skill directories",
 			"Detected CLI agents: " + detected,
@@ -400,9 +436,7 @@ func (m *Model) previewLines() []string {
 		if _, linked := skillBadges(*skill); linked > 0 {
 			lines = append(lines, fmt.Sprintf("Shared impact: edits apply to %d linked agent(s)", linked))
 		}
-		if update := m.updates[storeKey(skill)]; update.State == store.CheckUpdateAvailable {
-			lines = append(lines, fmt.Sprintf("  Update available (%s → %s)", shortCommit(update.CurrentCommit), shortCommit(update.RemoteCommit)))
-		}
+		lines = append(lines, updateLines("  ", m.updates[storeKey(skill)])...)
 		if m.dirty[skill.StorePath] {
 			lines = append(lines, "Local version: unsaved changes (*) — press u to save local version")
 		} else {
@@ -427,6 +461,16 @@ func (m *Model) previewLines() []string {
 					"  "+source.URL,
 					"  Pinned install (will not auto-update)",
 				)
+			case source.SourceType == store.SourceWellKnown:
+				label := "Source: well-known"
+				if source.WellKnownDigest != "" {
+					label = fmt.Sprintf("Source: well-known (%s)", shortDigest(source.WellKnownDigest))
+				}
+				lines = append(lines,
+					label,
+					"  "+source.URL,
+					"  Press U to update from source",
+				)
 			default:
 				lines = append(lines,
 					fmt.Sprintf("Source: Git (%s · %s)", ref, shortCommit(source.Commit)),
@@ -437,7 +481,14 @@ func (m *Model) previewLines() []string {
 		}
 	} else {
 		lines = append(lines, "", "Store: not imported (i to import)")
+		if provenance := m.lockedProvenance(*skill); provenance != nil {
+			lines = append(lines, updateLines("", m.updates[m.updateKeyFor(*skill)])...)
+			if updatableLockSource(provenance) {
+				lines = append(lines, "Press U to update from source")
+			}
+		}
 	}
+	lines = append(lines, m.provenanceLines(*skill)...)
 	if len(skill.Installations) == 0 {
 		lines = append(lines, "Installations: none")
 	} else {
@@ -469,6 +520,76 @@ func (m *Model) previewLines() []string {
 		}
 	}
 	return wrap(strings.Join(lines, "\n"), m.layout().right-4)
+}
+
+// updateLines renders what the last source check found about a skill. The
+// commit a skills CLI installation came from may be unknown.
+func updateLines(indent string, update store.UpstreamCheckResult) []string {
+	if update.State != store.CheckUpdateAvailable {
+		return nil
+	}
+	line := indent + "Update available"
+	if update.CurrentCommit != "" && update.RemoteCommit != "" {
+		line += fmt.Sprintf(" (%s → %s)", shortCommit(update.CurrentCommit), shortCommit(update.RemoteCommit))
+	}
+	lines := []string{line}
+	if update.CompareURL != "" {
+		lines = append(lines, "Compare: "+inline(update.CompareURL))
+	}
+	return lines
+}
+
+func shortDigest(digest string) string {
+	if hexPart, ok := strings.CutPrefix(digest, "sha256:"); ok && len(hexPart) > 12 {
+		return "sha256:" + hexPart[:12]
+	}
+	return digest
+}
+
+// provenanceLines renders what the last scan found about the skill. Lockfile
+// values are kept on one line each so that they cannot fake other fields.
+func (m *Model) provenanceLines(skill agents.Skill) []string {
+	provenance := m.provenance[skill.Identity()]
+	if provenance == nil {
+		return nil
+	}
+	var lines []string
+	add := func(label, value string) {
+		if value != "" {
+			lines = append(lines, label+": "+inline(value))
+		}
+	}
+	add("Version", provenance.Version)
+	switch provenance.ManagedBy {
+	case store.ManagedByLazyskill:
+		add("Managed by", "lazyskill store")
+	case store.ManagedBySkillsProject:
+		add("Managed by", "skills CLI (project)")
+	case store.ManagedBySkillsGlobal:
+		add("Managed by", "skills CLI (global)")
+	default:
+		add("Managed by", "local (unmanaged)")
+	}
+	if provenance.LockScope != "" {
+		source := provenance.Source
+		if source != "" && provenance.SourceType != "" {
+			source += " (" + provenance.SourceType + ")"
+		}
+		add("Source", source)
+		add("Ref", provenance.Ref)
+		add("Commit", shortCommit(provenance.Commit))
+		add("Skill path", provenance.SkillPath)
+		if provenance.LockState == skillslock.StateModified {
+			add("Lock state", "modified (differs from skills-lock.json)")
+		} else {
+			add("Lock state", string(provenance.LockState))
+		}
+		if provenance.SourceURL != provenance.Source {
+			add("Source URL", provenance.SourceURL)
+		}
+	}
+	add("Lock warning", provenance.LockWarning)
+	return lines
 }
 
 func (m *Model) scrollPreview(delta int) {

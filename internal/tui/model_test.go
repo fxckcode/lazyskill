@@ -1,19 +1,27 @@
 package tui
 
 import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
 	"github.com/fxckcode/lazyskill/internal/agents"
+	"github.com/fxckcode/lazyskill/internal/skillslock"
 	"github.com/fxckcode/lazyskill/internal/store"
 )
 
@@ -1050,7 +1058,7 @@ func TestActionsMenuAndEmptyOnboardingT5(t *testing.T) {
 	m := New(home, project, storage)
 	m.loading = false
 	rows := strings.Join(m.skillRows(80, 10), "\n") + strings.Join(m.previewLines(), "\n")
-	for _, want := range []string{"Create a skill", "Install from Git", "Actions menu", "Detected CLI agents:"} {
+	for _, want := range []string{"Create a skill", "Install Hub", "Actions menu", "Detected CLI agents:"} {
 		if !strings.Contains(rows, want) {
 			t.Errorf("missing %q: %s", want, rows)
 		}
@@ -1265,4 +1273,951 @@ func TestDoctorDialogShowsIncompleteRegistryGuidance(t *testing.T) {
 	if m.dialog == nil || !strings.Contains(m.dialog.detail, "Registry verification guide") || !strings.Contains(m.dialog.detail, "[missing]") {
 		t.Fatalf("dialog: %+v", m.dialog)
 	}
+}
+
+func TestInfoTabShowsVersionAndProvenance(t *testing.T) {
+	home, project, storage := newTestPaths(t)
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("XDG_STATE_HOME", "")
+	writeSkill(t, filepath.Join(project, ".agents", "skills", "locked", "SKILL.md"), "---\nname: locked\nversion: 1.2.0\n---\n")
+	writeSkill(t, filepath.Join(home, ".agents", "skills", "shared", "SKILL.md"), "---\nname: shared\n---\n")
+	writeSkill(t, filepath.Join(home, ".claude", "skills", "plain", "SKILL.md"), "# Plain")
+	writeSkill(t, filepath.Join(storage.Path, "stored", "SKILL.md"), "# Stored")
+	projectLock := filepath.Join(project, "skills-lock.json")
+	writeSkill(t, projectLock, `{"version":2,"skills":{"locked":{"source":"acme/skills","sourceType":"github",`+
+		`"sourceUrl":"https://example.test/skills.git","ref":"main","commit":"0123456789abcdef",`+
+		`"skillPath":"skills/locked/SKILL.md","computedHash":"stale"}}}`)
+	writeSkill(t, filepath.Join(home, ".agents", ".skill-lock.json"),
+		`{"version":3,"skills":{"shared":{"source":"acme/shared\nManaged by: forged","sourceType":"github"}}}`)
+
+	m := testModel(home, project, storage)
+	m.Update(tea.WindowSizeMsg{Width: 200, Height: 60})
+	// Rendering must not read lockfiles again.
+	if err := os.Remove(projectLock); err != nil {
+		t.Fatal(err)
+	}
+	m.tabs = 2
+	info := func(name string) []string {
+		t.Helper()
+		for i, index := range m.matches {
+			if m.skills[index].Name == name {
+				m.cursor[skillsPane] = i
+				return m.previewLines()
+			}
+		}
+		t.Fatalf("skill %q not listed", name)
+		return nil
+	}
+	for name, want := range map[string][]string{
+		"locked": {
+			"Version: 1.2.0", "Managed by: skills CLI (project)", "Source: acme/skills (github)", "Ref: main",
+			"Commit: 0123456", "Skill path: skills/locked/SKILL.md",
+			"Lock state: modified (differs from skills-lock.json)", "Source URL: https://example.test/skills.git",
+		},
+		"shared": {"Managed by: skills CLI (global)", "Source: acme/shared Managed by: forged (github)"},
+		"plain":  {"Managed by: local (unmanaged)"},
+		"stored": {"Managed by: lazyskill store"},
+	} {
+		lines := info(name)
+		for _, line := range want {
+			if !slices.Contains(lines, line) {
+				t.Errorf("%s: missing %q in:\n%s", name, line, strings.Join(lines, "\n"))
+			}
+		}
+		if name != "locked" && strings.Contains(strings.Join(lines, "\n"), "Version:") &&
+			!strings.Contains(strings.Join(lines, "\n"), "Local version:") {
+			t.Errorf("%s: unexpected version line", name)
+		}
+	}
+
+	writeSkill(t, projectLock, "{broken")
+	deliver(m, m.refresh()())
+	if lines := strings.Join(info("locked"), "\n"); !strings.Contains(lines, "Lock warning: invalid skills lockfile") ||
+		!strings.Contains(lines, "Managed by: local (unmanaged)") {
+		t.Fatalf("corrupt lockfile:\n%s", lines)
+	}
+}
+
+func TestImportInheritsSkillsLockSource(t *testing.T) {
+	home, project, storage := newTestPaths(t)
+	t.Setenv("XDG_STATE_HOME", "")
+	writeSkill(t, filepath.Join(home, ".agents", "skills", "guide", "SKILL.md"), "---\nname: guide\n---\n")
+	err := skillslock.UpsertGlobalLockEntries(home, map[string]skillslock.GlobalLockEntry{"guide": {
+		Source: "own/repo", SourceType: "github", SkillPath: "skills/guide/SKILL.md",
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lock, err := os.ReadFile(skillslock.GlobalLockPath(home))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := testModel(home, project, storage)
+	press(m, "i")
+	source, err := storage.Upstream("guide")
+	if err != nil || source.URL != "https://github.com/own/repo.git" || source.SkillPath != "skills/guide/SKILL.md" || source.ComputedHash == "" {
+		t.Fatalf("source = %+v, %v (status %q)", source, err, m.status)
+	}
+	if after, err := os.ReadFile(skillslock.GlobalLockPath(home)); err != nil || string(after) != string(lock) {
+		t.Fatalf("lockfile changed: %v", err)
+	}
+}
+
+func gitSkillRepo(t *testing.T, path, content string) (repo string, commit func(content string)) {
+	t.Helper()
+	repo = filepath.Join(t.TempDir(), "repo")
+	git := func(args ...string) {
+		t.Helper()
+		if out, err := exec.Command("git", append([]string{"-C", repo}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %s: %v", args, out, err)
+		}
+	}
+	file := filepath.Join(repo, filepath.FromSlash(path))
+	writeSkill(t, file, content)
+	git("init")
+	git("config", "user.name", "test")
+	git("config", "user.email", "test@local")
+	git("add", "-A")
+	git("commit", "-m", "base")
+	return repo, func(content string) {
+		writeSkill(t, file, content)
+		git("add", "-A")
+		git("commit", "-m", "change")
+	}
+}
+
+type lockedFixture struct {
+	home, project, dir, link string
+	storage                  *store.Store
+	repo, lock               string
+	upstream                 func(string)
+}
+
+const lockedBase = "---\nname: alpha\n---\nbase\n"
+
+// newLockedFixture lays out a project skill as the skills CLI does: files in
+// .agents/skills and a link from the Claude directory.
+func newLockedFixture(t *testing.T) lockedFixture {
+	t.Helper()
+	home, project, storage := newTestPaths(t)
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("XDG_STATE_HOME", "")
+	f := lockedFixture{home: home, project: project, storage: storage, dir: filepath.Join(project, ".agents", "skills", "alpha")}
+	f.repo, f.upstream = gitSkillRepo(t, "skills/alpha/SKILL.md", lockedBase)
+	writeSkill(t, filepath.Join(f.dir, "SKILL.md"), lockedBase)
+	f.link = filepath.Join(project, ".claude", "skills", "alpha")
+	if err := os.MkdirAll(filepath.Dir(f.link), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(f.dir, f.link); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	hash, err := skillslock.ComputeSkillFolderHash(f.dir, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := skillslock.UpsertLocalLockEntries(project, map[string]skillslock.LocalLockEntry{"alpha": {
+		Source: "own/repo", SourceType: "git", SourceURL: f.repo, SkillPath: "skills/alpha/SKILL.md", ComputedHash: hash,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	f.lock = readFile(t, skillslock.LocalLockPath(project))
+	return f
+}
+
+func readFile(t *testing.T, path string) string {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
+
+func selectSkillNamed(t *testing.T, m *Model, name string) {
+	t.Helper()
+	for i, index := range m.matches {
+		if m.skills[index].Name == name {
+			m.cursor[skillsPane] = i
+			m.loadVersions()
+			return
+		}
+	}
+	t.Fatalf("skill %q not listed", name)
+}
+
+func optionLabels(m *Model) []string {
+	var labels []string
+	if m.dialog != nil {
+		for _, option := range m.dialog.options {
+			labels = append(labels, option.label)
+		}
+	}
+	return labels
+}
+
+func TestBulkUpdateCoversStoreAndLockfileSkills(t *testing.T) {
+	f := newLockedFixture(t)
+	one, commitOne := gitSkillRepo(t, "SKILL.md", "one base\n")
+	two, commitTwo := gitSkillRepo(t, "SKILL.md", "two base\n")
+	for key, repo := range map[string]string{"one": one, "two": two} {
+		if err := f.storage.InstallFromGit(repo, "", key); err != nil {
+			t.Fatal(err)
+		}
+	}
+	commitOne("one remote\n")
+	f.upstream("---\nname: alpha\n---\nremote\n")
+
+	m := testModel(f.home, f.project, f.storage)
+	m.Update(tea.WindowSizeMsg{Width: 110, Height: 30})
+	if len(m.updates) != 0 {
+		t.Fatal("startup checked sources")
+	}
+	deliver(m, m.scan(true)())
+	if len(m.updates) != 0 {
+		t.Fatal("a periodic scan checked sources")
+	}
+	press(m, "C")
+	labels := optionLabels(m)
+	if len(labels) == 0 || labels[0] != "Update available skills (2)" || !strings.Contains(m.dialog.detail, "alpha [skills:project]: update_available") {
+		t.Fatalf("check dialog: %+v", m.dialog)
+	}
+	if got := readFile(t, skillslock.LocalLockPath(f.project)); got != f.lock {
+		t.Fatal("check changed the lockfile")
+	}
+	for _, row := range m.skillRows(80, 20) {
+		for name, want := range map[string]bool{"alpha": true, "one": true, "two": false} {
+			if strings.Contains(row, name+" [") && strings.Contains(row, "↑") != want {
+				t.Errorf("badge of %s: %q", name, row)
+			}
+		}
+	}
+	// Changed after the check, so it was not confirmed.
+	commitTwo("two remote\n")
+	press(m, "1")
+	if m.dialog == nil || m.dialog.title != "Update results" || !strings.Contains(m.dialog.detail, "alpha [skills:project]: updated") || strings.Contains(m.dialog.detail, "two") {
+		t.Fatalf("results: %+v", m.dialog)
+	}
+	for path, want := range map[string]string{
+		filepath.Join(f.storage.Path, "one", "SKILL.md"): "one remote\n",
+		filepath.Join(f.storage.Path, "two", "SKILL.md"): "two base\n",
+		filepath.Join(f.link, "SKILL.md"):                "---\nname: alpha\n---\nremote\n",
+	} {
+		if got := readFile(t, path); got != want {
+			t.Errorf("%s = %q, want %q", path, got, want)
+		}
+	}
+	for key, update := range m.updates {
+		if update.State == store.CheckUpdateAvailable {
+			t.Errorf("%q is still marked available", key)
+		}
+	}
+}
+
+func TestLockedSkillUpdateOffersAdoptOrOverwrite(t *testing.T) {
+	const edited, remote = "---\nname: alpha\n---\nmine\n", "---\nname: alpha\n---\nremote\n"
+	options := []string{"Adopt into lazyskill store (keep local edits)", "Overwrite from source (discard local changes)", "Cancel"}
+	setup := func(t *testing.T) (lockedFixture, *Model) {
+		f := newLockedFixture(t)
+		f.upstream(remote)
+		writeSkill(t, filepath.Join(f.dir, "SKILL.md"), edited)
+		m := testModel(f.home, f.project, f.storage)
+		m.Update(tea.WindowSizeMsg{Width: 110, Height: 30})
+		press(m, "U")
+		if !slices.Equal(optionLabels(m), options) || !strings.Contains(m.dialog.detail, "skills-lock.json") {
+			t.Fatalf("dialog = %+v (status %q)", m.dialog, m.status)
+		}
+		return f, m
+	}
+	t.Run("cancel", func(t *testing.T) {
+		f, m := setup(t)
+		press(m, "3")
+		if m.dialog != nil || readFile(t, filepath.Join(f.dir, "SKILL.md")) != edited {
+			t.Fatal("cancel changed the skill")
+		}
+	})
+	t.Run("adopt", func(t *testing.T) {
+		f, m := setup(t)
+		press(m, "1")
+		source, err := f.storage.Upstream("alpha")
+		if err != nil || source.URL != f.repo || source.SkillPath != "skills/alpha/SKILL.md" {
+			t.Fatalf("source = %+v, %v (status %q)", source, err, m.status)
+		}
+		if got := readFile(t, filepath.Join(f.storage.Path, "alpha", "SKILL.md")); got != edited {
+			t.Fatalf("stored = %q", got)
+		}
+		if got := readFile(t, filepath.Join(f.link, "SKILL.md")); got != edited {
+			t.Fatalf("agent link = %q", got)
+		}
+		if skill := m.selectedSkill(); skill == nil || !skill.InStore || readFile(t, skillslock.LocalLockPath(f.project)) != f.lock {
+			t.Fatalf("skill = %+v", skill)
+		}
+	})
+	t.Run("overwrite", func(t *testing.T) {
+		f, m := setup(t)
+		press(m, "2")
+		if !strings.Contains(m.status, "Updated alpha from source") || m.failed {
+			t.Fatalf("status = %q", m.status)
+		}
+		if got := readFile(t, filepath.Join(f.link, "SKILL.md")); got != remote {
+			t.Fatalf("installed = %q", got)
+		}
+	})
+}
+
+func TestLockedSkillUpdateAndActions(t *testing.T) {
+	const remote = "---\nname: alpha\n---\nremote\n"
+	f := newLockedFixture(t)
+	m := testModel(f.home, f.project, f.storage)
+	m.Update(tea.WindowSizeMsg{Width: 240, Height: 60})
+	press(m, "m")
+	labels := strings.Join(optionLabels(m), "\n")
+	for _, want := range []string{"Adopt into lazyskill store (i)", "Update in-place from source (U)", "Adopt & share with agents (S)"} {
+		if !strings.Contains(labels, want) {
+			t.Errorf("missing %q in:\n%s", want, labels)
+		}
+	}
+	if strings.Contains(labels, "Import & share") {
+		t.Errorf("generic import label for a locked skill:\n%s", labels)
+	}
+	special(m, tea.KeyEsc)
+
+	press(m, "U")
+	if m.dialog != nil || !strings.Contains(m.status, "alpha is already up to date") {
+		t.Fatalf("status = %q, dialog = %+v", m.status, m.dialog)
+	}
+
+	compare := "https://github.com/own/repo/compare/" + strings.Repeat("a", 40) + "..." + strings.Repeat("b", 40)
+	m.Update(checkUpdatesResult{results: []store.UpstreamCheckResult{{
+		Key: "alpha", ManagedBy: store.ManagedBySkillsProject, LockScope: agents.Project, State: store.CheckUpdateAvailable,
+		CurrentCommit: strings.Repeat("a", 40), RemoteCommit: strings.Repeat("b", 40), CompareURL: compare,
+	}}})
+	m.dialog = nil
+	m.tabs = 2
+	lines := m.previewLines()
+	for _, want := range []string{"Update available (aaaaaaa → bbbbbbb)", "Compare: " + compare, "Press U to update from source"} {
+		if !slices.Contains(lines, want) {
+			t.Errorf("missing %q in:\n%s", want, strings.Join(lines, "\n"))
+		}
+	}
+
+	// Edited after the last scan: the update still refuses and asks.
+	f.upstream(remote)
+	writeSkill(t, filepath.Join(f.dir, "SKILL.md"), "---\nname: alpha\n---\nmine\n")
+	press(m, "U")
+	if len(optionLabels(m)) != 3 || readFile(t, filepath.Join(f.dir, "SKILL.md")) != "---\nname: alpha\n---\nmine\n" {
+		t.Fatalf("stale scan: status = %q, dialog = %+v", m.status, m.dialog)
+	}
+}
+
+// hubPaths isolates the home, project, and store of an Install Hub test.
+func hubPaths(t *testing.T) (home, project string, storage *store.Store) {
+	t.Helper()
+	home, project, storage = newTestPaths(t)
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("XDG_STATE_HOME", "")
+	return home, project, storage
+}
+
+// hubStub serves skills.sh searches and a well-known index of alpha and beta.
+// replies maps a query to its hits; "{stub}" in a source is the stub address.
+func hubStub(t *testing.T, replies map[string][]store.SearchHit) (address string, queries func() []string) {
+	t.Helper()
+	var mu sync.Mutex
+	var seen []string
+	var server *httptest.Server
+	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/search":
+			query := r.URL.Query().Get("q")
+			mu.Lock()
+			seen = append(seen, query+"|"+r.URL.Query().Get("owner"))
+			mu.Unlock()
+			if query == "boom" {
+				http.Error(w, "down", http.StatusInternalServerError)
+				return
+			}
+			hits := []store.SearchHit{}
+			for _, hit := range replies[query] {
+				hit.Source = strings.ReplaceAll(hit.Source, "{stub}", server.URL)
+				hits = append(hits, hit)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"skills": hits})
+		case "/.well-known/agent-skills/index.json":
+			fmt.Fprint(w, `{"skills":[{"name":"alpha","description":"First","files":["SKILL.md"]},`+
+				`{"name":"beta","description":"Second","files":["SKILL.md"]}]}`)
+		case "/.well-known/agent-skills/alpha/SKILL.md":
+			fmt.Fprint(w, "---\nname: alpha\ndescription: First\n---\nalpha body\n")
+		case "/.well-known/agent-skills/beta/SKILL.md":
+			fmt.Fprint(w, "---\nname: beta\ndescription: Second\n---\nbeta body\n")
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(server.Close)
+	t.Setenv("SKILLS_API_URL", server.URL)
+	return server.URL, func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(seen)
+	}
+}
+
+// hubRepo commits the named skills beneath skills/ of a new local repository.
+func hubRepo(t *testing.T, names ...string) string {
+	t.Helper()
+	if testing.Short() {
+		t.Skip("uses a local Git repository")
+	}
+	repo := filepath.Join(t.TempDir(), "repo")
+	for _, name := range names {
+		writeSkill(t, filepath.Join(repo, "skills", name, "SKILL.md"), hubBody(name))
+	}
+	for _, args := range [][]string{{"init"}, {"add", "-A"}, {"-c", "user.name=test", "-c", "user.email=test@local", "commit", "-m", "base"}} {
+		if out, err := exec.Command("git", append([]string{"-C", repo}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %s: %v", args, out, err)
+		}
+	}
+	return repo
+}
+
+func hubBody(name string) string {
+	return "---\nname: " + name + "\ndescription: The " + name + " skill\n---\n" + name + " body\n"
+}
+
+// choose runs the option of the open dialog whose label contains text.
+func choose(t *testing.T, m *Model, text string) {
+	t.Helper()
+	for i, label := range optionLabels(m) {
+		if strings.Contains(label, text) {
+			m.dialog.selected = i
+			special(m, tea.KeyEnter)
+			return
+		}
+	}
+	t.Fatalf("no option %q in %+v (status %q)", text, m.dialog, m.status)
+}
+
+func wantDialog(t *testing.T, m *Model, title string) {
+	t.Helper()
+	if m.dialog == nil || !strings.Contains(m.dialog.title, title) {
+		t.Fatalf("want dialog %q, got %+v (status %q)", title, m.dialog, m.status)
+	}
+}
+
+// openSource walks the hub from I to the given source.
+func openSource(t *testing.T, m *Model, source string) {
+	t.Helper()
+	press(m, "I")
+	choose(t, m, "Install from URL")
+	press(m, source)
+	special(m, tea.KeyEnter)
+}
+
+// submitSearch types a query into the hub search box and runs it.
+func submitSearch(t *testing.T, m *Model, query string) {
+	t.Helper()
+	wantDialog(t, m, "Search skills.sh")
+	special(m, tea.KeyCtrlU)
+	press(m, query)
+	special(m, tea.KeyEnter)
+}
+
+func listed(m *Model, name string) bool {
+	return slices.ContainsFunc(m.skills, func(skill agents.Skill) bool { return skill.Name == name })
+}
+
+func TestHubOpenAndHelp(t *testing.T) {
+	home, project, storage := hubPaths(t)
+	m := testModel(home, project, storage)
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+
+	press(m, "I")
+	wantDialog(t, m, "Install Hub")
+	for _, want := range []string{"Search skills.sh", "Install from URL, owner/repo, or path"} {
+		if !strings.Contains(m.View(), want) {
+			t.Errorf("hub view lacks %q:\n%s", want, m.View())
+		}
+	}
+	special(m, tea.KeyEsc)
+	if m.dialog != nil {
+		t.Fatalf("Esc left %+v", m.dialog)
+	}
+	press(m, "m")
+	choose(t, m, "Install Hub")
+	wantDialog(t, m, "Install Hub")
+	special(m, tea.KeyEsc)
+
+	press(m, "?")
+	var seen strings.Builder
+	for range 4 {
+		seen.WriteString(m.View())
+		special(m, tea.KeyPgDown)
+	}
+	for _, want := range []string{"Install Hub: skills.sh search", "lazyskill store or skills lockfile", "Adopt into the store, or Overwrite", "Kg / Kp skills lockfile"} {
+		if !strings.Contains(seen.String(), want) {
+			t.Errorf("help lacks %q", want)
+		}
+	}
+}
+
+func TestHubSearch(t *testing.T) {
+	home, project, storage := hubPaths(t)
+	_, queries := hubStub(t, map[string][]store.SearchHit{
+		"red": {{ID: "a", Name: "\x1b[31mred\x1b[0m\u202e-skill\n", Source: "own/repo", Installs: 1234}},
+	})
+	m := testModel(home, project, storage)
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	press(m, "I")
+	choose(t, m, "Search skills.sh")
+
+	submitSearch(t, m, "red owner:Acme")
+	wantDialog(t, m, "skills.sh results (1)")
+	if got := queries(); !slices.Equal(got, []string{"red|acme"}) {
+		t.Fatalf("queries = %q", got)
+	}
+	view := m.View()
+	for _, want := range []string{"red-skill · own/repo", "1234 installs", "owner acme"} {
+		if !strings.Contains(view, want) {
+			t.Errorf("results lack %q:\n%s", want, view)
+		}
+	}
+	if strings.Contains(view, "\x1b[31mred") || strings.ContainsRune(view, '\u202e') {
+		t.Error("remote text was not sanitized")
+	}
+	special(m, tea.KeyEsc)
+	wantDialog(t, m, "Search skills.sh")
+	if m.dialog.text != "red owner:Acme" {
+		t.Errorf("query was not kept: %q", m.dialog.text)
+	}
+
+	submitSearch(t, m, "nothing")
+	wantDialog(t, m, "No skills found")
+	choose(t, m, "Edit search")
+
+	submitSearch(t, m, "boom")
+	wantDialog(t, m, "Search failed")
+	if !m.failed || !strings.Contains(m.dialog.detail, "HTTP 500") {
+		t.Fatalf("error = %q", m.dialog.detail)
+	}
+	choose(t, m, "Back")
+
+	submitSearch(t, m, "owner:")
+	wantDialog(t, m, "Search failed")
+	choose(t, m, "Back")
+
+	// A canceled search closes at once and its late result is ignored.
+	special(m, tea.KeyCtrlU)
+	press(m, "red")
+	_, pending := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	wantDialog(t, m, "Searching skills.sh")
+	special(m, tea.KeyEnter)
+	wantDialog(t, m, "Searching skills.sh")
+	special(m, tea.KeyEsc)
+	deliver(m, pending())
+	wantDialog(t, m, "Search skills.sh")
+	special(m, tea.KeyEsc)
+	wantDialog(t, m, "Install Hub")
+	special(m, tea.KeyEsc)
+	if m.dialog != nil || m.busy != "" {
+		t.Fatalf("left dialog %+v, busy %q", m.dialog, m.busy)
+	}
+}
+
+func TestHubSearchInstall(t *testing.T) {
+	home, project, storage := hubPaths(t)
+	local := t.TempDir()
+	writeSkill(t, filepath.Join(local, "SKILL.md"), hubBody("local"))
+	hubStub(t, map[string][]store.SearchHit{
+		"beta":  {{ID: "b", Name: "beta", Source: "{stub}", Installs: 1}},
+		"local": {{ID: "l", Name: "local", Source: local}},
+	})
+	m := testModel(home, project, storage)
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	press(m, "I")
+	choose(t, m, "Search skills.sh")
+
+	// A search server cannot point the hub at a local directory.
+	submitSearch(t, m, "local")
+	special(m, tea.KeyEnter)
+	wantDialog(t, m, "Read source failed")
+	if !strings.Contains(m.dialog.detail, "local directory") {
+		t.Fatalf("error = %q", m.dialog.detail)
+	}
+	choose(t, m, "Back")
+	special(m, tea.KeyEsc)
+
+	submitSearch(t, m, "beta")
+	special(m, tea.KeyEnter)
+	wantDialog(t, m, "Select skills")
+	if m.dialog.selected != 1 || !slices.Equal(m.dialog.marks, []bool{false, true}) {
+		t.Fatalf("searched skill not preselected: %d %v", m.dialog.selected, m.dialog.marks)
+	}
+	special(m, tea.KeyEnter)
+	wantDialog(t, m, "Install destination")
+	choose(t, m, "lazyskill Git store")
+	if m.dialog != nil || m.busy != "" || m.failed {
+		t.Fatalf("install: dialog %+v, busy %q, status %q", m.dialog, m.busy, m.status)
+	}
+	if got := readFile(t, filepath.Join(storage.Path, "beta", "SKILL.md")); !strings.Contains(got, "beta body") {
+		t.Fatalf("stored = %q", got)
+	}
+	if skill := m.selectedSkill(); skill == nil || skill.Name != "beta" || !skill.InStore || listed(m, "alpha") {
+		t.Fatalf("selected = %+v", skill)
+	}
+}
+
+func TestHubPickStore(t *testing.T) {
+	repo := hubRepo(t, "alpha", "beta", "gamma")
+	home, project, storage := hubPaths(t)
+	m := testModel(home, project, storage)
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+
+	openSource(t, m, repo)
+	wantDialog(t, m, "Select skills")
+	press(m, "a")
+	if !slices.Equal(m.dialog.marks, []bool{true, true, true}) {
+		t.Fatalf("a did not check all: %v", m.dialog.marks)
+	}
+	press(m, "a", " ", "j", "j", " ")
+	if view := m.View(); !strings.Contains(view, "[x] alpha") || !strings.Contains(view, "[ ] beta") || !strings.Contains(view, "[x] gamma") {
+		t.Fatalf("checklist:\n%s", view)
+	}
+	special(m, tea.KeyEnter)
+	wantDialog(t, m, "Install destination")
+	if labels := strings.Join(optionLabels(m), "\n"); strings.Contains(labels, "custom key") {
+		t.Fatalf("custom key offered for several skills:\n%s", labels)
+	}
+	choose(t, m, "lazyskill Git store")
+	if m.dialog != nil || !strings.Contains(m.status, "Installed alpha, gamma") {
+		t.Fatalf("status = %q, dialog = %+v", m.status, m.dialog)
+	}
+	if skill := m.selectedSkill(); skill == nil || skill.Name != "alpha" || !listed(m, "gamma") || listed(m, "beta") {
+		t.Fatalf("selected = %+v of %+v", skill, m.skills)
+	}
+	rows := strings.Join(m.skillRows(60, 10), "\n")
+	if !strings.Contains(rows, "alpha [S]") || !strings.Contains(rows, "gamma [S]") {
+		t.Fatalf("rows:\n%s", rows)
+	}
+
+	// The store never overwrites a key.
+	openSource(t, m, repo)
+	press(m, "1")
+	special(m, tea.KeyEnter)
+	choose(t, m, "lazyskill Git store")
+	wantDialog(t, m, "Install failed")
+	if !strings.Contains(m.dialog.detail, "already exists") || m.busy != "" {
+		t.Fatalf("detail = %q, busy %q", m.dialog.detail, m.busy)
+	}
+	choose(t, m, "Back")
+	wantDialog(t, m, "Install destination")
+	choose(t, m, "custom key")
+	special(m, tea.KeyCtrlU)
+	press(m, "second")
+	special(m, tea.KeyEnter)
+	if skill := m.selectedSkill(); m.dialog != nil || skill == nil || storeKey(skill) != "second" {
+		t.Fatalf("selected = %+v (status %q)", skill, m.status)
+	}
+}
+
+func TestHubLockfile(t *testing.T) {
+	for _, scope := range []string{agents.Global, agents.Project} {
+		t.Run(scope, func(t *testing.T) {
+			repo := hubRepo(t, "alpha", "beta")
+			home, project, storage := hubPaths(t)
+			base, lockfile, managed, badge := home, skillslock.GlobalLockPath(home), store.ManagedBySkillsGlobal, "Kg"
+			if scope == agents.Project {
+				base, lockfile, managed, badge = project, skillslock.LocalLockPath(project), store.ManagedBySkillsProject, "Kp"
+			}
+			m := testModel(home, project, storage)
+			m.Update(tea.WindowSizeMsg{Width: 100, Height: 40})
+			install := func() {
+				openSource(t, m, repo)
+				press(m, "2")
+				special(m, tea.KeyEnter)
+				choose(t, m, "skills lockfile · "+scope)
+				wantDialog(t, m, "Target agents")
+				choose(t, m, "Only Claude Code")
+			}
+
+			install()
+			installed := filepath.Join(base, ".agents", "skills", "beta", "SKILL.md")
+			if m.busy != "" || m.failed || !strings.Contains(m.status, "Installed beta [skills:"+scope+"]") {
+				t.Fatalf("status = %q, busy %q, dialog %+v", m.status, m.busy, m.dialog)
+			}
+			m.dialog = nil // Without link support the results list a copy.
+			if readFile(t, installed) != hubBody("beta") || !strings.Contains(readFile(t, lockfile), `"beta"`) {
+				t.Fatal("canonical directory or lockfile not written")
+			}
+			if got := readFile(t, filepath.Join(base, ".claude", "skills", "beta", "SKILL.md")); got != hubBody("beta") {
+				t.Fatalf("agent entry = %q", got)
+			}
+			skill := m.selectedSkill()
+			if skill == nil || skill.Name != "beta" || m.provenance[skill.Identity()].ManagedBy != managed {
+				t.Fatalf("selected = %+v", skill)
+			}
+			if rows := strings.Join(m.skillRows(60, 10), "\n"); !strings.Contains(rows, badge+"]") {
+				t.Fatalf("no %s badge:\n%s", badge, rows)
+			}
+			if _, err := os.Stat(storage.Path); !os.IsNotExist(err) {
+				t.Fatalf("lockfile install touched the store: %v", err)
+			}
+
+			const edited = "---\nname: beta\n---\nmine\n"
+			writeSkill(t, installed, edited)
+			lock := readFile(t, lockfile)
+			install()
+			wantDialog(t, m, "Skill already exists")
+			if !strings.Contains(m.dialog.detail, "skill already exists") || m.busy != "" {
+				t.Fatalf("detail = %q, busy %q", m.dialog.detail, m.busy)
+			}
+			// The highlighted option keeps the existing skill.
+			special(m, tea.KeyEnter)
+			if m.dialog != nil || readFile(t, installed) != edited || readFile(t, lockfile) != lock {
+				t.Fatalf("cancel changed the skill: %+v", m.dialog)
+			}
+			install()
+			choose(t, m, "Force / Replace")
+			if m.failed || readFile(t, installed) != hubBody("beta") {
+				t.Fatalf("replace: %q (status %q)", readFile(t, installed), m.status)
+			}
+		})
+	}
+}
+
+func TestHubBackAndCancel(t *testing.T) {
+	repo := hubRepo(t, "alpha", "beta")
+	home, project, storage := hubPaths(t)
+	m := testModel(home, project, storage)
+	m.Update(tea.WindowSizeMsg{Width: 44, Height: 14})
+
+	openSource(t, m, "one two three")
+	wantDialog(t, m, "Install failed")
+	special(m, tea.KeyEsc)
+	wantDialog(t, m, "Install from source")
+	special(m, tea.KeyCtrlU)
+	press(m, repo)
+	special(m, tea.KeyEnter)
+	press(m, "2")
+	special(m, tea.KeyEnter)
+	choose(t, m, "skills lockfile · project")
+	wantDialog(t, m, "Target agents")
+	// The longest list stays usable at the smallest size.
+	for range 20 {
+		press(m, "j")
+	}
+	if view := m.View(); !strings.Contains(view, "Only Pi") || lipgloss.Height(view) != 14 {
+		t.Fatalf("agents view:\n%s", view)
+	}
+	special(m, tea.KeyEsc)
+	wantDialog(t, m, "Install destination")
+	before := m.View()
+	special(m, tea.KeyPgDown)
+	press(m, "J")
+	if m.View() == before {
+		t.Fatal("destination details did not scroll")
+	}
+
+	// Canceling an install waits for the installer and reports what happened.
+	m.dialog.selected = 0
+	_, pending := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	wantDialog(t, m, "Installing")
+	if _, quit := m.Update(tea.KeyMsg{Type: tea.KeyCtrlC}); quit != nil {
+		t.Fatal("quit during an install")
+	}
+	special(m, tea.KeyEsc)
+	wantDialog(t, m, "Installing")
+	deliver(m, pending())
+	wantDialog(t, m, "Install destination")
+	if m.busy != "" || m.status != "Install canceled" {
+		t.Fatalf("busy %q, status %q", m.busy, m.status)
+	}
+	if entries, err := os.ReadDir(storage.Path); err == nil && len(entries) != 0 {
+		t.Fatalf("canceled install wrote %v", entries)
+	}
+
+	special(m, tea.KeyEsc)
+	wantDialog(t, m, "Select skills")
+	if !slices.Equal(m.dialog.marks, []bool{false, true}) {
+		t.Fatalf("marks lost: %v", m.dialog.marks)
+	}
+	special(m, tea.KeyEsc)
+	wantDialog(t, m, "Install from source")
+	if m.dialog.text != repo {
+		t.Fatalf("source lost: %q", m.dialog.text)
+	}
+	special(m, tea.KeyEsc)
+	wantDialog(t, m, "Install Hub")
+	special(m, tea.KeyEsc)
+	if m.dialog != nil || m.busy != "" || listed(m, "beta") {
+		t.Fatalf("left dialog %+v, busy %q", m.dialog, m.busy)
+	}
+}
+
+func TestHubSingleSkill(t *testing.T) {
+	repo := hubRepo(t, "solo")
+	home, project, storage := hubPaths(t)
+	m := testModel(home, project, storage)
+	openSource(t, m, repo)
+	// One skill needs no picker, and keeps the key the CLI would give it.
+	wantDialog(t, m, "Install destination")
+	choose(t, m, "lazyskill Git store")
+	if skill := m.selectedSkill(); skill == nil || storeKey(skill) != "solo" {
+		t.Fatalf("selected = %+v (status %q)", skill, m.status)
+	}
+}
+
+func TestWellKnownUpdateFromTUI(t *testing.T) {
+	var (
+		mu      sync.Mutex
+		body    []byte
+		digest  string
+		publish = func(text string) {
+			doc := "---\nname: alpha\ndescription: Well-known skill\n---\n" + text + "\n"
+			sum := sha256.Sum256([]byte(doc))
+			mu.Lock()
+			body = []byte(doc)
+			digest = "sha256:" + hex.EncodeToString(sum[:])
+			mu.Unlock()
+		}
+	)
+	publish("v1")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		currentBody := body
+		currentDigest := digest
+		mu.Unlock()
+		switch r.URL.Path {
+		case "/.well-known/agent-skills/index.json":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"$schema": "https://schemas.agentskills.io/discovery/0.2.0/schema.json",
+				"skills": []map[string]any{{
+					"name":        "alpha",
+					"description": "Well-known skill",
+					"type":        "skill-md",
+					"url":         "/skills/alpha.md",
+					"digest":      currentDigest,
+				}},
+			})
+		case "/skills/alpha.md":
+			_, _ = w.Write(currentBody)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	t.Run("project lockfile U and Adopt or Overwrite", func(t *testing.T) {
+		t.Setenv("XDG_STATE_HOME", "")
+		publish("v1")
+		home, project, storage := hubPaths(t)
+		results, err := store.InstallToSkillsLock(context.Background(), server.URL, store.SkillsInstallOptions{
+			Home: home, Project: project, Scope: agents.Project, Agents: []string{"agents"},
+		})
+		if err != nil || len(results) != 1 {
+			t.Fatalf("InstallToSkillsLock = %+v, %v", results, err)
+		}
+
+		m := testModel(home, project, storage)
+		m.Update(tea.WindowSizeMsg{Width: 110, Height: 30})
+		if len(m.skills) == 0 {
+			t.Fatal("expected scanned skill")
+		}
+		press(m, "]")
+		press(m, "]")
+		info := strings.Join(m.previewLines(), "\n")
+		if !strings.Contains(info, "Press U to update from source") {
+			t.Fatalf("Info tab lacks update hint:\n%s", info)
+		}
+
+		press(m, "m")
+		labels := strings.Join(optionLabels(m), "\n")
+		if !strings.Contains(labels, "Update in-place from source (U)") {
+			t.Fatalf("actions menu missing well-known update:\n%s", labels)
+		}
+		special(m, tea.KeyEsc)
+
+		publish("v2")
+		press(m, "U")
+		if m.failed || m.status != "Updated alpha from source" || m.dialog != nil {
+			t.Fatalf("status=%q failed=%t dialog=%+v", m.status, m.failed, m.dialog)
+		}
+		if got := readFile(t, filepath.Join(results[0].Path, "SKILL.md")); !strings.Contains(got, "v2") {
+			t.Fatalf("updated SKILL.md = %q", got)
+		}
+
+		press(m, "U")
+		if m.failed || m.status != "alpha is already up to date" || m.dialog != nil {
+			t.Fatalf("repeat status=%q failed=%t dialog=%+v", m.status, m.failed, m.dialog)
+		}
+
+		writeSkill(t, filepath.Join(results[0].Path, "SKILL.md"), "---\nname: alpha\n---\nlocal edit\n")
+		publish("v3")
+		press(m, "r")
+		press(m, "U")
+		wantDialog(t, m, "Local changes")
+		if opts := optionLabels(m); !slices.Contains(opts, "Adopt into lazyskill store (keep local edits)") ||
+			!slices.Contains(opts, "Overwrite from source (discard local changes)") {
+			t.Fatalf("unexpected dialog options: %v", opts)
+		}
+		choose(t, m, "Overwrite from source")
+		if m.failed || m.status != "Updated alpha from source" {
+			t.Fatalf("overwrite status=%q failed=%t", m.status, m.failed)
+		}
+		if got := readFile(t, filepath.Join(results[0].Path, "SKILL.md")); !strings.Contains(got, "v3") {
+			t.Fatalf("overwritten SKILL.md = %q", got)
+		}
+	})
+
+	t.Run("global lockfile U", func(t *testing.T) {
+		t.Setenv("XDG_STATE_HOME", "")
+		publish("v1")
+		home, project, storage := hubPaths(t)
+		results, err := store.InstallToSkillsLock(context.Background(), server.URL, store.SkillsInstallOptions{
+			Home: home, Project: project, Scope: agents.Global, Agents: []string{"agents"},
+		})
+		if err != nil || len(results) != 1 {
+			t.Fatalf("InstallToSkillsLock = %+v, %v", results, err)
+		}
+
+		m := testModel(home, project, storage)
+		m.Update(tea.WindowSizeMsg{Width: 110, Height: 30})
+		publish("v2")
+		press(m, "U")
+		if m.failed || m.status != "Updated alpha from source" || m.dialog != nil {
+			t.Fatalf("status=%q failed=%t dialog=%+v", m.status, m.failed, m.dialog)
+		}
+		if got := readFile(t, filepath.Join(results[0].Path, "SKILL.md")); !strings.Contains(got, "v2") {
+			t.Fatalf("updated global SKILL.md = %q", got)
+		}
+	})
+
+	t.Run("stored well-known info tab and U", func(t *testing.T) {
+		publish("v1")
+		home, project, storage := hubPaths(t)
+		if _, err := storage.InstallFromSource(server.URL, store.InstallOptions{}); err != nil {
+			t.Fatal(err)
+		}
+
+		m := testModel(home, project, storage)
+		m.Update(tea.WindowSizeMsg{Width: 110, Height: 30})
+		press(m, "]")
+		press(m, "]")
+		info := strings.Join(m.previewLines(), "\n")
+		if !strings.Contains(info, "Source: well-known (sha256:") || strings.Contains(info, "Source: Git") {
+			t.Fatalf("unexpected stored well-known Info tab:\n%s", info)
+		}
+
+		publish("v2")
+		press(m, "U")
+		if m.failed || m.status != "Updated alpha from source" || m.dialog != nil {
+			t.Fatalf("status=%q failed=%t dialog=%+v", m.status, m.failed, m.dialog)
+		}
+		if got := readFile(t, filepath.Join(storage.Path, "alpha", "SKILL.md")); !strings.Contains(got, "v2") {
+			t.Fatalf("updated stored SKILL.md = %q", got)
+		}
+	})
 }

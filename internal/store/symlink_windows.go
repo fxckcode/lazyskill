@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"syscall"
+
+	"github.com/fxckcode/lazyskill/internal/skillslock"
 )
 
 func scopedSymlink(root *os.Root, target, path string) error {
@@ -26,7 +28,9 @@ func scopedRemoveLink(root *os.Root, path string) error {
 		if err != nil {
 			return err
 		}
-		if info.Mode()&os.ModeSymlink == 0 {
+		if _, isLink, err := skillslock.ReadLinkIfLink(info, path); err != nil {
+			return err
+		} else if !isLink {
 			return fmt.Errorf("not a symlink: %s", path)
 		}
 		return os.Remove(path)

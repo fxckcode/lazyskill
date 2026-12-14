@@ -66,7 +66,7 @@ func (s *Store) InspectRegistry() (RegistryReport, error) {
 		case err != nil:
 			entry.Status, entry.Detail = "unreadable", err.Error()
 		default:
-			target, err := filepath.EvalSymlinks(path)
+			target, err := resolvedAbs(path)
 			if err != nil {
 				entry.Status, entry.Detail = "unreadable", err.Error()
 			} else if agents.StoreKeyForTarget(root, target) == entry.Key {
@@ -150,7 +150,7 @@ func (s *Store) DoctorContext(ctx context.Context, home, project string) ([]Doct
 				issue.Kind, issue.Detail = "broken", inst.BrokenReason
 			case counts[skill.Name] > 1:
 				issue.Kind, issue.Detail = "conflicting", "Multiple skills share the same name"
-			case inst.IsSymlink && !inst.PointsToStore:
+			case inst.IsSymlink && !inst.PointsToStore && !linksIntoCanonical(home, project, inst):
 				issue.Kind, issue.Detail = "unmanaged", "Link does not point to a stored skill"
 			default:
 				continue
@@ -219,7 +219,7 @@ func (s *Store) Repair(home, project string) (fixed []DoctorIssue, err error) {
 			}
 			_, stateErr := os.Stat(filepath.Join(root.Name(), path))
 			if actualKey == key && errors.Is(stateErr, os.ErrNotExist) {
-				if err = scopedRemoveLink(root, path); err != nil {
+				if err = removeLink(root, path); err != nil {
 					root.Close()
 					return err
 				}

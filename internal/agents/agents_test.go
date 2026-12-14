@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"runtime"
@@ -198,5 +199,164 @@ func TestLoopAndNestedLinkDoNotHideOtherSkills(t *testing.T) {
 	}
 	if inst := skills[2].Installations[0]; !inst.IsSymlink || inst.PointsToStore {
 		t.Fatalf("nested directory was treated as a managed link: %+v", inst)
+	}
+}
+
+func TestSkillVersionMetadata(t *testing.T) {
+	tests := []struct {
+		name, frontmatter            string
+		wantName, wantDesc, wantVers string
+	}{
+		{"string", "name: guide\nversion: 1.2.3", "guide", "", "1.2.3"},
+		{"quoted string", "version: \" v2 \"", "guide", "", "v2"},
+		{"integer", "version: 3", "guide", "", "3"},
+		{"float keeps its spelling", "version: 1.0", "guide", "", "1.0"},
+		{"nested metadata", "description: d\nmetadata:\n  version: \"2.0\"", "guide", "d", "2.0"},
+		{"top level wins", "version: 1.0.0\nmetadata:\n  version: 2.0.0", "guide", "", "1.0.0"},
+		{"null top level falls back", "version:\nmetadata:\n  version: 4", "guide", "", "4"},
+		{"alias", "a: &v 5.1\nversion: *v", "guide", "", "5.1"},
+		{"non scalar version", "name: guide\nversion: [1, 2]", "guide", "", ""},
+		{"boolean version", "version: true", "guide", "", ""},
+		{"scalar metadata keeps other fields", "name: guide\ndescription: d\nmetadata: none", "guide", "d", ""},
+		{"no version", "name: guide", "guide", "", ""},
+		{"malformed", "name: [broken\nversion: 1", "guide", "", ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "guide")
+			writeTestSkill(t, filepath.Join(dir, "SKILL.md"), "---\n"+tt.frontmatter+"\n---\n# Body")
+			skill, err := ReadSkillPath(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if skill.Name != tt.wantName || skill.Description != tt.wantDesc || skill.Version != tt.wantVers {
+				t.Fatalf("got name %q, description %q, version %q; want %q, %q, %q",
+					skill.Name, skill.Description, skill.Version, tt.wantName, tt.wantDesc, tt.wantVers)
+			}
+		})
+	}
+}
+
+func TestScanPopulatesVersion(t *testing.T) {
+	home, project, store := t.TempDir(), t.TempDir(), t.TempDir()
+	writeTestSkill(t, filepath.Join(store, "stored", "SKILL.md"), "---\nversion: 1.0.0\n---\n")
+	writeTestSkill(t, filepath.Join(home, ".claude/skills", "local", "SKILL.md"), "---\nmetadata:\n  version: 2\n---\n")
+	skills, err := Scan(home, project, store)
+	if err != nil || len(skills) != 2 {
+		t.Fatalf("scan: %+v, %v", skills, err)
+	}
+	if skills[0].Version != "2" || skills[1].Version != "1.0.0" {
+		t.Fatalf("versions = %q, %q", skills[0].Version, skills[1].Version)
+	}
+}
+
+func TestCanonicalSkillsDir(t *testing.T) {
+	home, project := t.TempDir(), t.TempDir()
+	for _, tt := range []struct{ home, project, scope, want string }{
+		{home, project, Global, filepath.Join(home, ".agents", "skills")},
+		{home, project, Project, filepath.Join(project, ".agents", "skills")},
+		{"", project, Global, ""},
+		{home, "", Project, ""},
+		{home, project, "", ""},
+	} {
+		if got := CanonicalSkillsDir(tt.home, tt.project, tt.scope); got != tt.want {
+			t.Errorf("CanonicalSkillsDir(%q, %q, %q) = %q, want %q", tt.home, tt.project, tt.scope, got, tt.want)
+		}
+	}
+}
+
+func junctionTestSkill(t *testing.T, target, path string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("cmd", "/c", "mklink", "/J", path, target).CombinedOutput(); err != nil {
+		t.Skipf("junctions unavailable: %v: %s", err, out)
+	}
+}
+
+func TestScanWindowsJunctions(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("junctions are Windows only")
+	}
+	root := t.TempDir()
+	home, project, store := filepath.Join(root, "home"), filepath.Join(root, "project"), filepath.Join(root, "store")
+	t.Setenv("APPDATA", filepath.Join(root, "roaming"))
+	canonical := filepath.Join(project, ".agents", "skills", "guide")
+	writeTestSkill(t, filepath.Join(canonical, "SKILL.md"), "---\nname: guide\n---\n")
+	writeTestSkill(t, filepath.Join(store, "stored", "SKILL.md"), "---\nname: stored\n---\n")
+	writeTestSkill(t, filepath.Join(root, "outside", "away", "SKILL.md"), "---\nname: away\n---\n")
+
+	claude := filepath.Join(project, ".claude", "skills")
+	junctionTestSkill(t, canonical, filepath.Join(claude, "guide"))
+	junctionTestSkill(t, filepath.Join(root, "outside", "away"), filepath.Join(claude, "away"))
+	// The store is reached through a junction, and so is one of its links.
+	alias := filepath.Join(root, "store-alias")
+	junctionTestSkill(t, store, alias)
+	junctionTestSkill(t, filepath.Join(alias, "stored"), filepath.Join(claude, "stored"))
+	gone := filepath.Join(store, "gone")
+	if err := os.Mkdir(gone, 0755); err != nil {
+		t.Fatal(err)
+	}
+	junctionTestSkill(t, gone, filepath.Join(claude, "gone"))
+	if err := os.Remove(gone); err != nil {
+		t.Fatal(err)
+	}
+
+	skills, err := Scan(home, project, alias)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := map[string]Installation{}
+	for _, skill := range skills {
+		for _, inst := range skill.Installations {
+			if inst.AgentID == "claude" {
+				found[filepath.Base(inst.Path)] = inst
+			}
+		}
+		if skill.Name == "guide" && len(skill.Installations) < 2 {
+			t.Errorf("junction and canonical copy were not grouped: %+v", skill)
+		}
+	}
+	for name, want := range map[string]struct {
+		target        string
+		points, broke bool
+	}{
+		"guide":  {canonical, false, false},
+		"away":   {filepath.Join(root, "outside", "away"), false, false},
+		"stored": {filepath.Join(alias, "stored"), true, false},
+		"gone":   {gone, false, true},
+	} {
+		got, ok := found[name]
+		if !ok || !got.IsSymlink || got.SymlinkTarget != want.target || got.PointsToStore != want.points || got.Broken != want.broke {
+			t.Errorf("%s: installation = %+v (found %v)", name, got, ok)
+		}
+	}
+	if key := StoreKeyForTarget(alias, gone); key != "gone" {
+		t.Errorf("store key of a missing target = %q", key)
+	}
+	if key := StoreKeyForTarget(store, filepath.Join(claude, "stored")); key != "stored" {
+		t.Errorf("store key of a junction = %q", key)
+	}
+}
+
+// Skill directories reached through a junction keep resolving their links.
+func TestScanWindowsLinkBelowJunctionedDirectory(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("junctions are Windows only")
+	}
+	root := t.TempDir()
+	home, project := filepath.Join(root, "home"), filepath.Join(root, "project")
+	t.Setenv("APPDATA", filepath.Join(root, "roaming"))
+	real := filepath.Join(root, "dotfiles")
+	writeTestSkill(t, filepath.Join(root, "target", "SKILL.md"), "---\nname: target\n---\n")
+	junctionTestSkill(t, filepath.Join(root, "target"), filepath.Join(real, "nested"))
+	junctionTestSkill(t, real, filepath.Join(project, ".claude", "skills"))
+	skills, err := Scan(home, project, "")
+	if err != nil || len(skills) != 1 || len(skills[0].Installations) != 1 {
+		t.Fatalf("scan = %+v, %v", skills, err)
+	}
+	if inst := skills[0].Installations[0]; !inst.IsSymlink || inst.Broken {
+		t.Fatalf("installation = %+v", inst)
 	}
 }

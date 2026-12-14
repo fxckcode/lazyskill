@@ -7,11 +7,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	tea "github.com/charmbracelet/bubbletea"
 
 	"github.com/fxckcode/lazyskill/internal/agents"
+	"github.com/fxckcode/lazyskill/internal/skillslock"
 	"github.com/fxckcode/lazyskill/internal/store"
 )
 
@@ -27,6 +29,49 @@ type dialog struct {
 	offset              int
 	confirm             bool
 	submit              func(string) tea.Cmd
+	// back replaces closing on Esc with a return to the previous step.
+	back func()
+	// wait marks a dialog waiting for a command: only Esc acts, by calling it.
+	wait func()
+	// marks turns options into a checklist that choose receives.
+	marks  []bool
+	choose func([]int) tea.Cmd
+	// notes follow their option and stay visible when its label is clipped.
+	notes []string
+	hint  string
+}
+
+// closeDialog closes d, returning to the previous step when it has one.
+func (m *Model) closeDialog(d *dialog) {
+	m.dialog = nil
+	if d.back != nil {
+		d.back()
+	}
+}
+
+// pick runs option i, or toggles its mark in a checklist.
+func (m *Model) pick(d *dialog, i int) tea.Cmd {
+	if d.marks != nil {
+		d.marks[i] = !d.marks[i]
+		return nil
+	}
+	m.dialog = nil
+	return d.options[i].run()
+}
+
+// confirmMarks passes the checked rows, or the highlighted one, to choose.
+func (m *Model) confirmMarks(d *dialog) tea.Cmd {
+	var chosen []int
+	for i, marked := range d.marks {
+		if marked {
+			chosen = append(chosen, i)
+		}
+	}
+	if len(chosen) == 0 {
+		chosen = []int{d.selected}
+	}
+	m.dialog = nil
+	return d.choose(chosen)
 }
 
 type editorResult struct{ err error }
@@ -40,10 +85,16 @@ type operationResult struct {
 
 func (m *Model) handleDialog(key tea.KeyMsg) tea.Cmd {
 	d := m.dialog
+	if d.wait != nil {
+		if key.Type == tea.KeyEsc {
+			d.wait()
+		}
+		return nil
+	}
 	if len(d.options) > 0 {
 		switch key.String() {
 		case "esc":
-			m.dialog = nil
+			m.closeDialog(d)
 		case "j", "down":
 			d.selected = min(d.selected+1, len(d.options)-1)
 		case "k", "up":
@@ -57,15 +108,27 @@ func (m *Model) handleDialog(key tea.KeyMsg) tea.Cmd {
 		case "pgup":
 			d.offset = max(0, d.offset-max(1, m.helpRows()/2))
 		case "enter":
-			m.dialog = nil
-			return d.options[d.selected].run()
+			if d.marks != nil {
+				return m.confirmMarks(d)
+			}
+			return m.pick(d, d.selected)
+		case " ":
+			if d.marks != nil {
+				return m.pick(d, d.selected)
+			}
+		case "a":
+			if d.marks != nil {
+				all := !slices.Contains(d.marks, false)
+				for i := range d.marks {
+					d.marks[i] = !all
+				}
+			}
 		default:
 			k := key.String()
 			if len(k) == 1 && k[0] >= '1' && k[0] <= '9' {
 				i := int(k[0] - '1')
 				if i < len(d.options) {
-					m.dialog = nil
-					return d.options[i].run()
+					return m.pick(d, i)
 				}
 			}
 		}
@@ -73,7 +136,7 @@ func (m *Model) handleDialog(key tea.KeyMsg) tea.Cmd {
 	}
 	switch key.Type {
 	case tea.KeyEsc:
-		m.dialog = nil
+		m.closeDialog(d)
 		return nil
 	case tea.KeyEnter:
 		if d.submit == nil {
@@ -223,14 +286,7 @@ func (m *Model) confirmImportShare(next func(*Model) tea.Cmd) {
 		m.setStatus("No installation to import", nil)
 		return
 	}
-	source := skill.Installations[0]
-	if m.focus == agentsPane {
-		if a := m.selectedAgent(); a != nil {
-			if i := installationFor(skill, a.ID, m.scope); i != nil {
-				source = *i
-			}
-		}
-	}
+	source := m.importSource(skill)
 	if source.Broken {
 		m.setStatus("Cannot import a broken installation", nil)
 		return
@@ -416,25 +472,12 @@ func (m *Model) undoDialog() tea.Cmd {
 	})
 }
 
-func (m *Model) installDialog() {
-	m.dialog = &dialog{title: "Install Git skill", detail: "Enter NAME URL [REF]", submit: func(input string) tea.Cmd {
-		fields := strings.Fields(input)
-		if len(fields) < 2 || len(fields) > 3 {
-			m.setStatus("Expected NAME URL [REF]", nil)
-			return nil
-		}
-		ref := ""
-		if len(fields) == 3 {
-			ref = fields[2]
-		}
-		return m.perform("Install "+fields[0], func() error { return m.store.InstallFromGit(fields[1], ref, fields[0]) })
-	}}
-}
-
 type upstreamResult struct {
 	name, key string
 	result    store.UpstreamUpdateResult
 	err       error
+	// Set for a lockfile skill, to ask again when it has local edits.
+	identity, lockScope, lockKey string
 }
 
 type checkUpdatesResult struct {
@@ -454,6 +497,11 @@ func shortCommit(hash string) string {
 }
 func (m *Model) upstreamUpdate() tea.Cmd {
 	skill := m.selectedSkill()
+	if skill != nil {
+		if provenance := m.lockedProvenance(*skill); provenance != nil {
+			return m.lockedUpstreamUpdate(*skill, provenance)
+		}
+	}
 	if skill == nil || !skill.InStore {
 		m.setStatus("Import a skill first; only Git-installed skills have a remote source", nil)
 		return nil
@@ -488,6 +536,91 @@ func (m *Model) upstreamUpdate() tea.Cmd {
 			}
 		}
 	})
+}
+
+// updatableLockSource reports whether a lockfile entry records a source that
+// can be checked and fetched again.
+func updatableLockSource(p *store.SkillProvenance) bool {
+	if p == nil {
+		return false
+	}
+	switch p.SourceType {
+	case store.SourceGitHub, store.SourceGitLab, store.SourceGit:
+		return true
+	case store.SourceWellKnown:
+		base := p.SourceBaseURL
+		if p.LockScope == agents.Project {
+			base = p.SourceURL
+		}
+		return base != "" && p.WellKnownDigest != ""
+	default:
+		return false
+	}
+}
+
+// lockedUpstreamUpdate updates in place a skill a skills lockfile manages.
+func (m *Model) lockedUpstreamUpdate(skill agents.Skill, provenance *store.SkillProvenance) tea.Cmd {
+	if !updatableLockSource(provenance) {
+		m.dialog = &dialog{title: "Update from source · " + skill.Name, detail: "No updatable source configured.\nThe skills lockfile does not record an updatable Git or well-known source for this skill."}
+		return nil
+	}
+	scope, key := provenance.LockScope, m.lockKeys[skill.Identity()]
+	if provenance.LockState == skillslock.StateModified {
+		m.modifiedLockDialog(skill, scope, key)
+		return nil
+	}
+	return m.runLockedUpdate(skill, scope, key, false)
+}
+
+func (m *Model) runLockedUpdate(skill agents.Skill, scope, key string, force bool) tea.Cmd {
+	home, project := m.home, m.project
+	message := upstreamResult{name: skill.Name, identity: skill.Identity(), lockScope: scope, lockKey: key}
+	managedBy := store.ManagedBySkillsProject
+	if scope == agents.Global {
+		managedBy = store.ManagedBySkillsGlobal
+	}
+	message.key = updateKey(managedBy, key)
+	m.busy = "Updating " + skill.Name + " from source"
+	return func() tea.Msg {
+		message.result, message.err = store.UpdateLockedSkill(home, project, scope, key, force)
+		return message
+	}
+}
+
+// modifiedLockDialog asks what to do with local edits of a locked skill. The
+// first option keeps them.
+func (m *Model) modifiedLockDialog(skill agents.Skill, scope, key string) {
+	unchanged := func() bool {
+		current := m.selectedSkill()
+		if current == nil || current.Identity() != skill.Identity() {
+			m.setStatus("The selection changed; nothing was done", nil)
+			return false
+		}
+		return true
+	}
+	lockfile := "skills-lock.json"
+	if scope == agents.Global {
+		lockfile = ".skill-lock.json"
+	}
+	m.dialog = &dialog{
+		title:  "Local changes · " + skill.Name,
+		detail: "The installed files differ from what " + lockfile + " records.\nUpdating from source in place would discard these edits.",
+		options: []dialogOption{
+			{"Adopt into lazyskill store (keep local edits)", func() tea.Cmd {
+				if !unchanged() {
+					return nil
+				}
+				return m.importSkill()
+			}},
+			{"Overwrite from source (discard local changes)", func() tea.Cmd {
+				if !unchanged() {
+					return nil
+				}
+				return m.runLockedUpdate(skill, scope, key, true)
+			}},
+			{"Cancel", func() tea.Cmd { return nil }},
+		},
+	}
 }
 
 func (m *Model) editSkill() tea.Cmd {
@@ -571,7 +704,13 @@ func (m *Model) actionsDialog() {
 		}})
 	}
 	if skill != nil {
-		if !skill.InStore {
+		if provenance := m.lockedProvenance(*skill); provenance != nil {
+			add("Adopt into lazyskill store (i)", "i")
+			if updatableLockSource(provenance) {
+				add("Update in-place from source (U)", "U")
+			}
+			add("Adopt & share with agents (S)", "S")
+		} else if !skill.InStore {
 			add("Import into central store (i)", "i")
 			add("Import & share with agents (S)", "S")
 		} else {
@@ -583,7 +722,7 @@ func (m *Model) actionsDialog() {
 				add("Save local version (u)", "u")
 			}
 			if m.upstream != nil && m.upstream.HasSource && !m.upstream.Pinned {
-				add("Update from Git source (U)", "U")
+				add("Update from source (U)", "U")
 			}
 			if m.focus == versionsPane && m.selectedVersion() != nil {
 				add("Restore selected version (Enter)", "enter")
@@ -598,7 +737,7 @@ func (m *Model) actionsDialog() {
 	}
 	add("Check all Git sources for updates (C)", "C")
 	add("Create new skill (n)", "n")
-	add("Install skill from Git (I)", "I")
+	add("Install Hub: search skills.sh or add a source (I)", "I")
 	other := agents.Global
 	if m.scope == agents.Global {
 		other = agents.Project
