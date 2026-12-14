@@ -1,0 +1,204 @@
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"text/tabwriter"
+	"unicode"
+
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/x/ansi"
+
+	"github.com/fxckcode/lazyskill/internal/agents"
+	"github.com/fxckcode/lazyskill/internal/store"
+	"github.com/fxckcode/lazyskill/internal/tui"
+)
+
+var version = "dev"
+
+type usageError struct{ error }
+
+func main() {
+	if err := run(os.Args[1:], os.Stdout, os.Stderr); err != nil {
+		fmt.Fprintln(os.Stderr, "lazyskill:", err)
+		var usage usageError
+		if errors.As(err, &usage) {
+			os.Exit(2)
+		}
+		os.Exit(1)
+	}
+}
+
+func run(args []string, stdout, stderr io.Writer) error {
+	flags := flag.NewFlagSet("lazyskill", flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	projectDir := flags.String("dir", ".", "project directory to scan")
+	storeDir := flags.String("store", "", "Git store directory (default ~/.local/share/lazyskill/store)")
+	opts := commandOptions{}
+	flags.BoolVar(&opts.json, "json", false, "emit structured JSON")
+	flags.StringVar(&opts.name, "name", "", "store key for import/install")
+	flags.StringVar(&opts.ref, "ref", "", "Git branch, tag or commit to install")
+	flags.StringVar(&opts.description, "description", "", "description for create")
+	flags.StringVar(&opts.message, "message", "", "snapshot commit message")
+	flags.StringVar(&opts.agent, "agent", "", "target agent ID or all")
+	flags.StringVar(&opts.scope, "scope", agents.Global, "sharing scope (global or project)")
+	flags.BoolVar(&opts.keepCopy, "keep-copy", false, "do not replace the imported source with a link")
+	flags.BoolVar(&opts.fix, "fix", false, "remove broken links into the store")
+	flags.BoolVar(&opts.force, "force", false, "rename or delete despite warnings about potentially dangling links")
+	flags.BoolVar(&opts.upstream, "upstream", false, "merge changes from the installed Git upstream")
+	ordered := interspersed(flags, args)
+	flags.Usage = func() {
+		if end := len(ordered) - 1; end >= 0 {
+			for i := end - 1; i >= 0; i-- {
+				if ordered[i] == "--" {
+					if usage, ok := commandUsage[ordered[i+1]]; ok {
+						fmt.Fprintln(flags.Output(), "Usage: lazyskill [--dir DIR] [--store PATH] [--json]", ordered[i+1], usage)
+						return
+					}
+					break
+				}
+			}
+		}
+		fmt.Fprintln(flags.Output(), "Usage: lazyskill [flags] [command [arguments]]")
+		fmt.Fprintln(flags.Output(), "Commands: list, show, import, install, create, edit, rename, delete, duplicate, share, unshare, update, history, diff, checkout, restore, doctor, version")
+		flags.PrintDefaults()
+	}
+	if err := flags.Parse(ordered); err != nil {
+		return flagResult(err)
+	}
+	command := ""
+	var parameters []string
+	if flags.NArg() > 0 {
+		command = flags.Arg(0)
+		parameters = flags.Args()[1:]
+	}
+	if command == "version" {
+		if len(parameters) != 0 {
+			return usageError{errors.New("version takes no arguments")}
+		}
+		if opts.json {
+			return json.NewEncoder(stdout).Encode(map[string]string{"version": version})
+		}
+		_, err := fmt.Fprintln(stdout, "lazyskill", version)
+		return err
+	}
+
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return err
+	}
+	project, err := filepath.Abs(*projectDir)
+	if err != nil {
+		return err
+	}
+	info, err := os.Stat(project)
+	if err != nil {
+		return fmt.Errorf("project directory: %w", err)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("project path is not a directory: %s", project)
+	}
+	if *storeDir == "" {
+		*storeDir, err = store.DefaultPath()
+		if err != nil {
+			return err
+		}
+	}
+	path, err := filepath.Abs(*storeDir)
+	if err != nil {
+		return err
+	}
+	storage := store.New(path)
+	if command != "" {
+		err := opts.run(command, parameters, home, project, storage, stdout, stderr)
+		if errors.Is(err, store.ErrInvalidSkillName) {
+			return usageError{err}
+		}
+		return err
+	}
+	model := tui.New(home, project, storage)
+	_, err = tea.NewProgram(model, tea.WithAltScreen(), tea.WithMouseCellMotion(), tea.WithOutput(stdout)).Run()
+	return err
+}
+
+func interspersed(flags *flag.FlagSet, args []string) []string {
+	var switches, parameters []string
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			parameters = append(parameters, args[i+1:]...)
+			break
+		}
+		if !strings.HasPrefix(arg, "-") || arg == "-" {
+			parameters = append(parameters, arg)
+			continue
+		}
+		switches = append(switches, arg)
+		name, _, assigned := strings.Cut(strings.TrimLeft(arg, "-"), "=")
+		if found := flags.Lookup(name); found != nil && !assigned {
+			if b, ok := found.Value.(interface{ IsBoolFlag() bool }); !ok || !b.IsBoolFlag() {
+				if i+1 == len(args) || args[i+1] == "--" {
+					return switches
+				}
+				i++
+				switches = append(switches, args[i])
+			}
+		}
+	}
+	return append(append(switches, "--"), parameters...)
+}
+
+func flagResult(err error) error {
+	if errors.Is(err, flag.ErrHelp) {
+		return nil
+	}
+	return usageError{err}
+}
+
+func printSkills(out io.Writer, skills []agents.Skill) error {
+	table := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(table, "Name\tStore\tScopes\tAgents")
+	for _, skill := range skills {
+		inStore := "no"
+		if skill.InStore {
+			inStore = "yes"
+		}
+		scopes, installed := make(map[string]bool), make(map[string]bool)
+		for _, installation := range skill.Installations {
+			scopes[installation.Scope] = true
+			installed[installation.AgentID] = true
+		}
+		var scopeNames, agentNames []string
+		for _, scope := range []string{agents.Global, agents.Project} {
+			if scopes[scope] {
+				scopeNames = append(scopeNames, scope)
+			}
+		}
+		for _, agent := range agents.Supported {
+			if installed[agent.ID] {
+				agentNames = append(agentNames, agent.Name)
+			}
+		}
+		name := strings.Map(func(r rune) rune {
+			if unicode.IsControl(r) {
+				return ' '
+			}
+			return r
+		}, ansi.Strip(skill.Name))
+		fmt.Fprintf(table, "%s\t%s\t%s\t%s\n", name, inStore, joinOrDash(scopeNames), joinOrDash(agentNames))
+	}
+	return table.Flush()
+}
+
+func joinOrDash(names []string) string {
+	if len(names) == 0 {
+		return "-"
+	}
+	return strings.Join(names, ", ")
+}

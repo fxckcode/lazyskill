@@ -1,0 +1,357 @@
+package tui
+
+import (
+	"fmt"
+	"strings"
+	"unicode"
+
+	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
+
+	"github.com/fxckcode/lazyskill/internal/agents"
+)
+
+var (
+	accent    = lipgloss.AdaptiveColor{Light: "#005E52", Dark: "#72DFC7"}
+	muted     = lipgloss.AdaptiveColor{Light: "#59646E", Dark: "#A7B0BA"}
+	warning   = lipgloss.AdaptiveColor{Light: "#A52A29", Dark: "#FF8B87"}
+	emphasis  = lipgloss.NewStyle().Bold(true)
+	selection = emphasis.Foreground(accent)
+	faint     = lipgloss.NewStyle().Foreground(muted)
+)
+
+var helpText = strings.Join([]string{
+	"1 / 2 / 3 / 4         Focus Skills, Agents, Versions, Preview",
+	"Tab / Shift+Tab       Cycle focus forward / back",
+	"j / k, ↑ / ↓          Select next / previous row",
+	"/                     Filter skills by name or description",
+	"Enter / Esc           Leave filter; Esc again clears it",
+	"g                     Switch between global and project",
+	"Space / s             Share or unshare the selected agent",
+	"S                     Batch share or unshare in active scope",
+	"i                     Import and link the selected skill",
+	"I / U                 Install from Git / update from upstream",
+	"n / R / x             Create / rename / delete a stored skill",
+	"y / z                 Duplicate / restore a deleted skill",
+	"e                     Edit the skill in your editor",
+	"D                     Doctor and repair broken store links",
+	"u                     Save changes as a Git version",
+	"Enter / c             Restore the selected version",
+	"v                     Pin or clear a comparison version",
+	"[ / ]                 Switch Content, Diff, and Info tabs",
+	"J / K                 Scroll preview or diff",
+	"PgUp / PgDn           Scroll by page",
+	"r / Esc               Rescan skills / cancel scan",
+	"!                     Show full error details",
+	"?                     Toggle help (Esc closes it)",
+	"q / Ctrl+C            Quit",
+	"",
+	"Badges: G global · P project · S store · L linked · * dirty",
+}, "\n")
+
+type layout struct {
+	left, right, body int
+	skills, agents    int
+}
+
+func (m *Model) layout() layout {
+	left, body := m.width*38/100, m.height-2
+	return layout{
+		left: left, right: m.width - left, body: body,
+		skills: max(4, body*33/100), agents: max(4, body*39/100),
+	}
+}
+
+func (m *Model) View() string {
+	if m.width < 44 || m.height < 14 {
+		return clip("Resize to at least 44×14 · q quit", m.width)
+	}
+	if m.help {
+		width := min(m.width-4, 70)
+		lines := wrap(helpText, width-4)
+		start := min(m.helpOffset, m.helpLimit())
+		content := box("lazyskill · Keybindings", lines[start:], width, m.helpRows()+3, true)
+		return lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center, content)
+	}
+	if m.dialog != nil {
+		d := m.dialog
+		width := min(m.width-4, 76)
+		lines := wrap(d.detail, width-4)
+		if d.submit != nil && !d.confirm {
+			lines = append(lines, clip("> "+inline(d.text)+"▏", width-4), "", "Enter confirm · Esc cancel · Ctrl+U clear")
+		}
+		if d.submit == nil {
+			lines = append(lines, "", "j/k or Page Up/Down · Esc close")
+		}
+		rows := min(len(lines), m.height-5)
+		start := min(d.offset, max(0, len(lines)-rows))
+		overlay := box(inline(d.title), lines[start:], width, rows+3, true)
+		return lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center, overlay)
+	}
+
+	l := m.layout()
+	skillTitle := "[1] Skills"
+	if m.filter || m.query != "" {
+		skillTitle += " /" + inline(m.query)
+		if m.filter {
+			skillTitle += "▏"
+		}
+	}
+	skills := box(skillTitle, m.skillRows(l.left-4, l.skills-3), l.left, l.skills, m.focus == skillsPane)
+	agentTitle := "[2] Agents (" + m.scope + ")"
+	if ansi.StringWidth(agentTitle) > l.left-4 {
+		agentTitle = "[2] Agents " + strings.ToUpper(m.scope[:1])
+	}
+	sharing := box(agentTitle, m.agentRows(l.left-4, l.agents-3), l.left, l.agents, m.focus == agentsPane)
+	versionHeight := l.body - l.skills - l.agents
+	versions := box("[3] Versions", m.versionRows(l.left-4, versionHeight-3), l.left, versionHeight, m.focus == versionsPane)
+	left := lipgloss.JoinVertical(lipgloss.Left, skills, sharing, versions)
+
+	active := []string{"[1 Content]", "[2 Diff]", "[3 Info]"}[m.tabs]
+	title := "[4] Preview · " + active
+	lines := m.previewLines()
+	offset := min(m.previewOffset, max(0, len(lines)-m.previewRows()))
+	right := box(title, lines[offset:], l.right, l.body, m.focus == previewPane)
+	hints := "lazyskill · ? help · ! error · Tab focus · [/] tabs · i import · n new · S share · q quit"
+	status := m.status
+	if status == "" {
+		status = "Ready · " + m.project
+	}
+	if m.loading && m.busy == "" {
+		status = "Scanning skills… · Esc cancel"
+	}
+	if (m.reading || m.checking) && m.busy == "" && !m.failed {
+		status = "Reading store… · Esc cancel"
+	}
+	if m.busy != "" && m.status != operationInProgress {
+		status = m.busy + "…"
+	}
+	statusStyle := faint
+	if m.failed {
+		statusStyle = emphasis.Foreground(warning)
+	}
+	footer := faint.Render(clip(hints, m.width)) + "\n" + statusStyle.Render(clip(inline(status), m.width))
+	return lipgloss.JoinHorizontal(lipgloss.Top, left, right) + "\n" + footer
+}
+
+func box(title string, lines []string, width, height int, active bool) string {
+	border, color := lipgloss.RoundedBorder(), muted
+	heading := emphasis
+	if active {
+		border, color, heading = lipgloss.DoubleBorder(), accent, selection
+	}
+	inner := width - 4
+	body := []string{heading.Render(clip(title, inner))}
+	body = append(body, lines[:min(len(lines), max(0, height-3))]...)
+	return lipgloss.NewStyle().
+		Border(border).BorderForeground(color).Padding(0, 1).
+		Width(width - 2).Height(height - 2).Render(strings.Join(body, "\n"))
+}
+
+func (m *Model) skillRows(width, height int) []string {
+	if len(m.matches) == 0 {
+		hint := "No skills found"
+		if m.loading && len(m.skills) == 0 {
+			hint = "Loading skills…"
+		} else if m.query != "" {
+			hint = "No matching skills"
+		}
+		return []string{faint.Render(clip(hint, width))}
+	}
+	rows := make([]string, 0, height)
+	cursor := m.cursor[skillsPane]
+	start, end := window(cursor, len(m.matches), height)
+	for i := start; i < end; i++ {
+		skill := m.skills[m.matches[i]]
+		badges, linked := skillBadges(skill)
+		dirty := ""
+		if m.dirty[skill.StorePath] {
+			dirty = "*"
+		}
+		rows = append(rows, listRow(skill.Name, fmt.Sprintf(" [%s%s] %dL", badges, dirty, linked), width, i == cursor))
+	}
+	return rows
+}
+
+func skillBadges(skill agents.Skill) (string, int) {
+	global, project := false, false
+	linked := make(map[string]bool)
+	for _, installation := range skill.Installations {
+		global = global || installation.Scope == agents.Global
+		project = project || installation.Scope == agents.Project
+		if installation.PointsToStore {
+			linked[installation.AgentID] = true
+		}
+	}
+	badges := ""
+	if global {
+		badges += "G"
+	}
+	if project {
+		badges += "P"
+	}
+	if skill.InStore {
+		badges += "S"
+	}
+	return badges, len(linked)
+}
+
+func (m *Model) agentRows(width, height int) []string {
+	rows := make([]string, 0, height)
+	cursor, skill := m.cursor[agentsPane], m.selectedSkill()
+	start, end := window(cursor, len(agents.Supported), height)
+	for i := start; i < end; i++ {
+		agent := agents.Supported[i]
+		status := " [--]"
+		if installation := installationFor(skill, agent.ID, m.scope); installation != nil {
+			status = " [local]"
+			if installation.PointsToStore {
+				status = " [linked]"
+			}
+			if installation.Broken {
+				status = " [broken]"
+			}
+		}
+		rows = append(rows, listRow(agent.Name, status, width, i == cursor))
+	}
+	return rows
+}
+
+func (m *Model) versionRows(width, height int) []string {
+	if len(m.versions) == 0 {
+		return []string{faint.Render(clip("No saved versions", width))}
+	}
+	rows := make([]string, 0, height)
+	cursor := m.cursor[versionsPane]
+	start, end := window(cursor, len(m.versions), height)
+	for i := start; i < end; i++ {
+		version := m.versions[i]
+		subject, _, _ := strings.Cut(version.Message, "\n")
+		label := version.ShortHash + " " + version.Date.Format("2006-01-02") + " " + subject
+		rows = append(rows, listRow(label, "", width, i == cursor))
+	}
+	return rows
+}
+
+func window(cursor, count, height int) (int, int) {
+	start := max(0, min(cursor-height/2, count-height))
+	return start, min(start+height, count)
+}
+
+func listRow(label, suffix string, width int, selected bool) string {
+	prefix := "  "
+	if selected {
+		prefix = "› "
+	}
+	suffix = clip(suffix, max(0, width-4))
+	row := prefix + clip(inline(label), width-2-ansi.StringWidth(suffix)) + suffix
+	if selected {
+		return selection.Render(row)
+	}
+	return row
+}
+
+func (m *Model) previewLines() []string {
+	if m.tabs == 1 {
+		if m.diff == "" {
+			return []string{"No version diff to display"}
+		}
+		return wrap(m.diff, m.layout().right-4)
+	}
+	skill := m.selectedSkill()
+	if skill == nil {
+		return []string{"No skill selected", "", "Install a skill in an agent directory,", "then press r to rescan."}
+	}
+	if m.tabs == 0 {
+		if len(skill.Installations) != 0 && skill.Installations[0].Broken {
+			return wrap(skill.Installations[0].BrokenReason, m.layout().right-4)
+		}
+		return wrap(skill.Content, m.layout().right-4)
+	}
+	lines := []string{inline(skill.Name)}
+	if skill.Description != "" {
+		lines = append(lines, "", skill.Description)
+	}
+	if skill.InStore {
+		lines = append(lines, "", "Store: "+skill.StorePath)
+		if m.dirty[skill.StorePath] {
+			lines = append(lines, "Git: unsaved changes (*)")
+		} else {
+			lines = append(lines, "Git: no unsaved changes")
+		}
+	} else {
+		lines = append(lines, "", "Store: not imported (i to import)")
+	}
+	if len(skill.Installations) == 0 {
+		lines = append(lines, "Installations: none")
+	} else {
+		lines = append(lines, "Installations:")
+		for _, installation := range skill.Installations {
+			agentName := installation.AgentID
+			for _, agent := range agents.Supported {
+				if agent.ID == installation.AgentID {
+					agentName = agent.Name
+					break
+				}
+			}
+			entry := fmt.Sprintf("  %s (%s)", agentName, installation.Scope)
+			switch {
+			case installation.Broken:
+				entry += " [broken]"
+			case installation.PointsToStore:
+				entry += " [linked to store]"
+			case installation.IsSymlink:
+				entry += " [symlink]"
+			default:
+				entry += " [local]"
+			}
+			lines = append(lines, entry)
+			lines = append(lines, "    "+installation.Path)
+			if installation.IsSymlink {
+				lines = append(lines, "    → "+installation.SymlinkTarget)
+			}
+		}
+	}
+	return wrap(strings.Join(lines, "\n"), m.layout().right-4)
+}
+
+func (m *Model) scrollPreview(delta int) {
+	m.previewOffset = max(0, min(m.previewOffset+delta, m.previewLimit()))
+}
+
+func (m *Model) previewRows() int { return max(1, m.layout().body-3) }
+
+func (m *Model) previewLimit() int {
+	return max(0, len(m.previewLines())-m.previewRows())
+}
+
+func (m *Model) helpRows() int { return max(1, min(17, m.height-5)) }
+
+func (m *Model) helpLimit() int {
+	return max(0, len(wrap(helpText, min(m.width-4, 70)-4))-m.helpRows())
+}
+
+func wrap(text string, width int) []string {
+	text = strings.ReplaceAll(text, "\r\n", "\n")
+	return strings.Split(ansi.Hardwrap(plain(text), max(1, width), true), "\n")
+}
+
+func clip(text string, width int) string {
+	if width <= 0 {
+		return ""
+	}
+	return ansi.Truncate(text, width, "…")
+}
+
+func inline(text string) string {
+	return strings.ReplaceAll(plain(text), "\n", " ")
+}
+
+func plain(text string) string {
+	return strings.Map(func(r rune) rune {
+		if r != '\n' && unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, strings.ReplaceAll(ansi.Strip(text), "\t", "    "))
+}

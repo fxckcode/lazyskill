@@ -1,0 +1,595 @@
+package tui
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
+
+	"github.com/fxckcode/lazyskill/internal/agents"
+	"github.com/fxckcode/lazyskill/internal/store"
+)
+
+func newTestPaths(t *testing.T) (home, project string, storage *store.Store) {
+	t.Helper()
+	canonicalTemp := func() string {
+		path, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	return canonicalTemp(), canonicalTemp(), store.New(filepath.Join(canonicalTemp(), "store"))
+}
+
+func writeSkill(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func press(m *Model, keys ...string) {
+	for _, key := range keys {
+		deliver(m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(key)})
+	}
+}
+
+func special(m *Model, key tea.KeyType) {
+	deliver(m, tea.KeyMsg{Type: key})
+}
+
+func deliver(m *Model, msg tea.Msg) {
+	if batch, ok := msg.(tea.BatchMsg); ok {
+		for _, cmd := range batch {
+			deliver(m, cmd())
+		}
+		return
+	}
+	_, cmd := m.Update(msg)
+	if cmd != nil {
+		deliver(m, cmd())
+	}
+}
+
+func testModel(home, project string, storage *store.Store) *Model {
+	m := New(home, project, storage)
+	deliver(m, m.refresh()())
+	return m
+}
+
+func TestNewModelAndPaneNavigation(t *testing.T) {
+	home, project, storage := newTestPaths(t)
+	writeSkill(t, filepath.Join(home, ".claude/skills/first/SKILL.md"), "# Hello")
+	writeSkill(t, filepath.Join(project, ".agents/skills/second.md"), "# World")
+	m := testModel(home, project, storage)
+	if m.focus != skillsPane || m.scope != agents.Global || m.selectedSkill().Name != "first" {
+		t.Fatalf("unexpected initial state: %+v", m)
+	}
+	if _, err := os.Stat(storage.Path); !os.IsNotExist(err) {
+		t.Fatalf("opening an uninitialized store unexpectedly created it: %v", err)
+	}
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 26})
+	for _, label := range []string{"[1] Skills", "[2] Agents (global)", "[3] Versions", "Preview", "first [G] 0L", "# Hello"} {
+		if !strings.Contains(m.View(), label) {
+			t.Errorf("missing %q from the initial view", label)
+		}
+	}
+	special(m, tea.KeyDown)
+	if m.selectedSkill().Name != "second" {
+		t.Fatal("down did not select the second skill")
+	}
+	special(m, tea.KeyTab)
+	press(m, "j")
+	if m.focus != agentsPane || m.cursor[agentsPane] != 1 {
+		t.Fatal("Tab or j did not navigate the Agents pane")
+	}
+	special(m, tea.KeyShiftTab)
+	press(m, "k")
+	if m.focus != skillsPane || m.selectedSkill().Name != "first" {
+		t.Fatal("Shift+Tab or k did not navigate the Skills pane")
+	}
+	press(m, "3")
+	if m.focus != versionsPane || !strings.Contains(m.View(), "No version diff to display") {
+		t.Fatal("3 did not show the Versions pane and empty Diff")
+	}
+	press(m, "2")
+	if m.focus != agentsPane {
+		t.Fatal("2 did not focus Agents")
+	}
+	press(m, "1")
+	if m.focus != skillsPane {
+		t.Fatal("1 did not focus Skills")
+	}
+}
+
+func TestFilteringAndRescan(t *testing.T) {
+	home, project, storage := newTestPaths(t)
+	writeSkill(t, filepath.Join(project, ".cursor/skills/alpha.md"), "# Alpha")
+	writeSkill(t, filepath.Join(project, ".cursor/skills/beta.md"), "---\nname: beta\ndescription: Quick reference\n---\n")
+	m := testModel(home, project, storage)
+	press(m, "2", "/", "QUICK")
+	if !m.filter || m.focus != skillsPane || len(m.matches) != 1 || m.selectedSkill().Name != "beta" {
+		t.Fatalf("filter did not select a case-insensitive description match: %+v", m)
+	}
+	special(m, tea.KeyEnter)
+	if m.filter || m.query != "QUICK" {
+		t.Fatal("Enter should leave filter mode without dropping the query")
+	}
+	press(m, "/", "z")
+	if m.selectedSkill() != nil {
+		t.Fatal("nonmatching query should leave no selection")
+	}
+	special(m, tea.KeyBackspace)
+	special(m, tea.KeyEsc)
+	if m.filter || m.selectedSkill().Name != "beta" {
+		t.Fatal("backspace and Esc should restore the previous match and leave filter mode")
+	}
+	special(m, tea.KeyEsc)
+	if len(m.matches) != 2 || m.query != "" {
+		t.Fatal("Esc outside input mode should clear the filter")
+	}
+	writeSkill(t, filepath.Join(project, ".pi/skills/gamma/SKILL.md"), "# Gamma")
+	press(m, "r")
+	if len(m.matches) != 3 || m.selectedSkill().Name != "beta" {
+		t.Fatal("rescan did not pick up the new skill or lost the selection")
+	}
+}
+
+func TestAdoptShareUnshareAndScope(t *testing.T) {
+	home, project, storage := newTestPaths(t)
+	source := filepath.Join(home, ".claude/skills/guide.md")
+	writeSkill(t, source, "# Guide")
+	m := testModel(home, project, storage)
+	m.Update(tea.WindowSizeMsg{Width: 112, Height: 36})
+
+	press(m, "2", "s")
+	if !strings.Contains(m.status, "before sharing") {
+		t.Fatalf("unimported share status = %q", m.status)
+	}
+	press(m, "i")
+	stored := filepath.Join(storage.Path, "guide", "SKILL.md")
+	if dest, err := os.Readlink(source); err != nil || dest != stored {
+		t.Fatalf("adopted Markdown link = %q, %v", dest, err)
+	}
+	if !m.selectedSkill().InStore || len(m.versions) != 1 || !strings.Contains(m.View(), "[linked]") {
+		t.Fatal("import did not refresh the skill, agent status, and history")
+	}
+	press(m, "g", "j")
+	if m.scope != agents.Project || !strings.Contains(m.View(), "[2] Agents (project)") {
+		t.Fatal("g did not switch to project scope")
+	}
+	special(m, tea.KeySpace)
+	shared := filepath.Join(project, ".agents/skills/guide")
+	if dest, err := os.Readlink(shared); err != nil || dest != filepath.Dir(stored) {
+		t.Fatalf("shared project link = %q, %v", dest, err)
+	}
+	if !strings.Contains(m.View(), "guide [GPS] 4L") || installationFor(m.selectedSkill(), "codex", agents.Project) == nil {
+		t.Fatal("sharing did not refresh linked agent and scope badges")
+	}
+	press(m, "s")
+	if _, err := os.Lstat(shared); !os.IsNotExist(err) {
+		t.Fatalf("unshare did not remove the project link: %v", err)
+	}
+	press(m, "g", "k", "s")
+	if _, err := os.Lstat(source); !os.IsNotExist(err) {
+		t.Fatalf("unshare should remove the original standalone link by filename: %v", err)
+	}
+	if skill := m.selectedSkill(); m.scope != agents.Global || skill == nil || !skill.InStore || len(skill.Installations) != 0 {
+		t.Fatalf("the skill should remain discoverable in the store: %+v", skill)
+	}
+}
+
+func TestProjectScopeDoesNotMutateMatchingGlobalDirectory(t *testing.T) {
+	home, _, storage := newTestPaths(t)
+	source := filepath.Join(t.TempDir(), "guide.md")
+	writeSkill(t, source, "# Guide")
+	if err := storage.ImportSkill("guide", source, false); err != nil {
+		t.Fatal(err)
+	}
+	m := testModel(home, home+string(filepath.Separator)+".", storage)
+	link := filepath.Join(home, ".claude/skills/guide")
+	press(m, "2", "g", "s")
+	if !strings.Contains(m.status, "Press g to switch to global scope") {
+		t.Fatalf("expected status directing user to global scope, got %q", m.status)
+	}
+	if _, err := os.Lstat(link); !os.IsNotExist(err) {
+		t.Fatalf("project share created a global link: %v", err)
+	}
+	press(m, "g", "s")
+	target, err := os.Readlink(link)
+	if err != nil || target != filepath.Join(storage.Path, "guide") {
+		t.Fatalf("global share link = %q, %v", target, err)
+	}
+	press(m, "g", "s")
+	if got, err := os.Readlink(link); err != nil || got != target {
+		t.Fatalf("project unshare mutated the global link: %q, %v", got, err)
+	}
+	press(m, "g", "s")
+	if _, err := os.Lstat(link); !os.IsNotExist(err) {
+		t.Fatalf("global unshare left a link: %v", err)
+	}
+	m.cursor[agentsPane] = len(agents.Supported) - 1
+	press(m, "g", "s")
+	if got, err := os.Readlink(filepath.Join(home, ".pi/skills/guide")); err != nil || got != target {
+		t.Fatalf("project share with a distinct global directory was blocked: %q, %v", got, err)
+	}
+}
+
+func TestAdoptRefusesAnExistingStorePath(t *testing.T) {
+	home, project, storage := newTestPaths(t)
+	storedSource := filepath.Join(t.TempDir(), "original.md")
+	const original = "---\nname: renamed\n---\n# Stored copy"
+	writeSkill(t, storedSource, original)
+	if err := storage.ImportSkill("guide", storedSource, false); err != nil {
+		t.Fatal(err)
+	}
+	local := filepath.Join(project, ".pi/skills/guide.md")
+	const localBody = "# Local copy"
+	writeSkill(t, local, localBody)
+	m := testModel(home, project, storage)
+	if skill := m.selectedSkill(); skill == nil || skill.Name != "guide" || skill.InStore {
+		t.Fatalf("expected local guide to be selected, got %+v", skill)
+	}
+	press(m, "i")
+	if !m.failed || !strings.Contains(m.status, "already exists") {
+		t.Fatalf("expected import collision error, got %q", m.status)
+	}
+	stored := filepath.Join(storage.Path, "guide", "SKILL.md")
+	if got, err := os.ReadFile(stored); err != nil || string(got) != original {
+		t.Fatalf("stored copy changed: %q, %v", got, err)
+	}
+	if info, err := os.Lstat(local); err != nil || !info.Mode().IsRegular() {
+		t.Fatalf("local skill should remain a regular file: %v, %v", info, err)
+	}
+	if got, err := os.ReadFile(local); err != nil || string(got) != localBody {
+		t.Fatalf("local copy changed: %q, %v", got, err)
+	}
+}
+
+func TestVersionDiffAndRestore(t *testing.T) {
+	home, project, storage := newTestPaths(t)
+	source := filepath.Join(project, ".pi/skills/guide/SKILL.md")
+	writeSkill(t, source, "first body\n")
+	m := testModel(home, project, storage)
+	press(m, "i")
+	if skill := m.selectedSkill(); skill == nil || !skill.InStore {
+		t.Fatalf("directory import did not succeed: %q (%+v)", m.status, skill)
+	}
+	writeSkill(t, source, "second body\n")
+	press(m, "u")
+	special(m, tea.KeyEnter)
+	press(m, "3")
+	if len(m.versions) != 2 || !strings.Contains(m.diff, "+second body") {
+		t.Fatalf("expected two versions and an updated diff: %v, %s (status %q)", m.versions, m.diff, m.status)
+	}
+	first := m.versions[1].ShortHash
+	press(m, "j")
+	if !strings.Contains(m.diff, "+first body") {
+		t.Fatal("version navigation did not update the diff")
+	}
+	special(m, tea.KeyEnter)
+	press(m, "y")
+	if len(m.versions) != 3 || m.selectedVersion().Message != "Restore skill guide to "+first {
+		t.Fatalf("restoration did not add a commit and refresh history: %+v", m.versions)
+	}
+	if content, err := os.ReadFile(source); err != nil || string(content) != "first body\n" {
+		t.Fatalf("linked installation did not see restored content: %q, %v", content, err)
+	}
+	press(m, "u")
+	if m.status != "No changes to save" {
+		t.Fatalf("clean snapshot status = %q", m.status)
+	}
+}
+
+func TestEmptyAndErrorStatuses(t *testing.T) {
+	home, project, storage := newTestPaths(t)
+	m := testModel(home, project, storage)
+	press(m, "i")
+	if m.status != "No skill selected" {
+		t.Fatalf("empty import status = %q", m.status)
+	}
+	press(m, "3", "c")
+	if m.status != "No version selected" {
+		t.Fatalf("empty restore status = %q", m.status)
+	}
+	writeSkill(t, filepath.Join(project, ".pi/skills/guide/SKILL.md"), "---\nname: ../unsafe\n---\n")
+	press(m, "r", "i")
+	if !m.failed || !strings.Contains(m.status, "invalid skill name") {
+		t.Fatalf("failed import status = %q", m.status)
+	}
+	writeSkill(t, filepath.Join(project, ".claude/skills"), "not a directory")
+	press(m, "r")
+	if !m.failed || !strings.Contains(m.status, "Scan failed") {
+		t.Fatalf("failed scan status = %q", m.status)
+	}
+}
+
+func TestViewAdaptsAndScrolls(t *testing.T) {
+	home, project, storage := newTestPaths(t)
+	writeSkill(t, filepath.Join(project, ".pi/skills/guide/SKILL.md"),
+		strings.Repeat("long preview line · 界\n", 60)+"\x1b[2Jbottom marker")
+	m := testModel(home, project, storage)
+	for _, size := range []tea.WindowSizeMsg{{Width: 44, Height: 14}, {Width: 80, Height: 24}, {Width: 110, Height: 32}} {
+		m.Update(size)
+		if got := lipgloss.Width(m.View()); got != size.Width {
+			t.Errorf("view width at %+v = %d", size, got)
+		}
+		if got := lipgloss.Height(m.View()); got != size.Height {
+			t.Errorf("view height at %+v = %d", size, got)
+		}
+	}
+	press(m, "J")
+	if m.previewOffset != 1 {
+		t.Fatal("J did not scroll the preview")
+	}
+	press(m, "K")
+	for i := 0; i < 6; i++ {
+		special(m, tea.KeyPgDown)
+	}
+	if view := m.View(); !strings.Contains(view, "bottom marker") || strings.Contains(view, "\x1b[2J") {
+		t.Fatal("Page Down did not reveal a sanitized end of the preview")
+	}
+	press(m, "?")
+	if !m.help || !strings.Contains(m.View(), "Keybindings") || !strings.Contains(m.View(), "Cycle focus") {
+		t.Fatal("help should show all keybindings at a normal terminal size")
+	}
+	press(m, "?")
+	if m.help {
+		t.Fatal("? did not dismiss help")
+	}
+}
+
+func TestDuplicateNameImportsPreviewedInstallation(t *testing.T) {
+	home, project, storage := newTestPaths(t)
+	first := filepath.Join(home, ".claude/skills/first.md")
+	second := filepath.Join(project, ".pi/skills/second.md")
+	writeSkill(t, first, "---\nname: deploy\n---\nClaude content")
+	writeSkill(t, second, "---\nname: deploy\n---\nPi content")
+	m := testModel(home, project, storage)
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 26})
+	press(m, "j")
+	if !strings.Contains(m.View(), "Pi content") {
+		t.Fatalf("Pi selection does not show its contents: %+v", m.selectedSkill())
+	}
+	press(m, "i")
+	content, err := os.ReadFile(filepath.Join(storage.Path, "deploy", "SKILL.md"))
+	if err != nil || !strings.Contains(string(content), "Pi content") {
+		t.Fatalf("imported content = %q, %v", content, err)
+	}
+	if info, err := os.Lstat(first); err != nil || !info.Mode().IsRegular() {
+		t.Fatalf("import modified the other agent's copy: %v, %v", info, err)
+	}
+}
+
+func TestPreviewFocusMouseScrollErrorDetailsAndRefresh(t *testing.T) {
+	home, project, storage := newTestPaths(t)
+	path := filepath.Join(project, ".pi/skills/guide/SKILL.md")
+	writeSkill(t, path, strings.Repeat("body\n", 50))
+	m := testModel(home, project, storage)
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 25})
+	press(m, "3")
+	special(m, tea.KeyTab)
+	press(m, "[", "j")
+	if m.focus != previewPane || m.previewOffset != 1 {
+		t.Fatalf("preview focus: %d; offset: %d", m.focus, m.previewOffset)
+	}
+	deliver(m, tea.MouseMsg{Button: tea.MouseButtonWheelDown})
+	if m.previewOffset != 4 {
+		t.Fatalf("mouse scroll offset = %d", m.previewOffset)
+	}
+	m.setStatus("Error", os.ErrPermission)
+	press(m, "!")
+	if !strings.Contains(m.View(), "permission denied") {
+		t.Fatal("error detail was not visible")
+	}
+	special(m, tea.KeyEsc)
+	writeSkill(t, path, "changed externally")
+	_, cmd := m.Update(refreshTick{})
+	if cmd == nil {
+		t.Fatal("idle tick did not schedule a scan")
+	}
+	_, nextTick := m.Update(cmd())
+	if nextTick == nil {
+		t.Fatal("periodic scan did not schedule its next tick")
+	}
+	if !strings.Contains(m.View(), "changed externally") {
+		t.Fatal("periodic scan did not update preview")
+	}
+	if m.loading || strings.Contains(m.View(), "Scanning skills") {
+		t.Fatal("periodic scan left its progress state visible")
+	}
+}
+
+func TestUndoAndDuplicateDialogs(t *testing.T) {
+	home, project, storage := newTestPaths(t)
+	m := testModel(home, project, storage)
+	press(m, "z")
+	if m.dialog == nil || m.dialog.detail != "No deleted skills" {
+		t.Fatal("missing empty deleted-skill state")
+	}
+	special(m, tea.KeyEsc)
+	if _, err := storage.CreateSkill("guide", "Instructions"); err != nil {
+		t.Fatal(err)
+	}
+	if err := storage.DeleteSkill("guide", home, project); err != nil {
+		t.Fatal(err)
+	}
+	press(m, "z")
+	if m.dialog == nil || m.dialog.text != "guide" {
+		t.Fatal("expected deleted guide")
+	}
+	special(m, tea.KeyEnter)
+	if skill := m.selectedSkill(); skill == nil || skill.Name != "guide" {
+		t.Fatal("restored skill not selected")
+	}
+	press(m, "y", "copy")
+	special(m, tea.KeyEnter)
+	if skill := m.selectedSkill(); skill == nil || skill.Name != "copy" {
+		t.Fatal("duplicated skill not selected")
+	}
+}
+
+func TestIncompleteRegistryRequiresExplicitConfirmation(t *testing.T) {
+	for _, action := range []string{"R", "x"} {
+		t.Run(action, func(t *testing.T) {
+			home, project, storage := newTestPaths(t)
+			skillPath, err := storage.CreateSkill("guide", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeSkill(t, filepath.Join(storage.Path, ".lazyskill-links.json"), `{"incomplete":true}`)
+			m := testModel(home, project, storage)
+			begin := func() {
+				press(m, action)
+				if action == "R" {
+					special(m, tea.KeyCtrlU)
+					press(m, "renamed")
+					special(m, tea.KeyEnter)
+				} else {
+					press(m, "y")
+				}
+				if m.dialog == nil || !m.dialog.confirm || !strings.Contains(m.dialog.detail, "other projects may become dangling") {
+					t.Fatal("missing explicit warning and confirmation")
+				}
+			}
+			begin()
+			press(m, "n")
+			if _, err := os.Stat(skillPath); err != nil {
+				t.Fatalf("cancel modified the skill: %v", err)
+			}
+			begin()
+			press(m, "y")
+			if _, err := os.Stat(skillPath); !os.IsNotExist(err) {
+				t.Fatalf("confirmed operation did not remove the old path: %v", err)
+			}
+			if action == "R" {
+				if skill := m.selectedSkill(); skill == nil || skill.Name != "renamed" {
+					t.Fatal("renamed skill not selected")
+				}
+			}
+		})
+	}
+}
+
+func TestStoreQueriesAreDeferredAndCancelable(t *testing.T) {
+	home, project, storage := newTestPaths(t)
+	if _, err := storage.CreateSkill("guide", ""); err != nil {
+		t.Fatal(err)
+	}
+	m := New(home, project, storage)
+	_, history := m.Update(m.refresh()())
+	if history == nil || !m.reading || len(m.versions) != 0 {
+		t.Fatal("history was not deferred")
+	}
+	deliver(m, history())
+	_, diff := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("3")})
+	if diff == nil || !m.reading || m.diff != "" {
+		t.Fatal("diff was not deferred")
+	}
+	special(m, tea.KeyEsc)
+	deliver(m, diff())
+	if m.reading || m.diff != "" {
+		t.Fatal("canceled diff was applied")
+	}
+	_, doctor := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("D")})
+	if doctor == nil || !m.checking || m.dialog != nil {
+		t.Fatal("doctor was not deferred")
+	}
+	deliver(m, doctor())
+	if m.checking || m.dialog == nil {
+		t.Fatal("doctor result was not applied")
+	}
+}
+
+func TestPeriodicScanPreservesVersionAndScroll(t *testing.T) {
+	home, project, storage := newTestPaths(t)
+	if _, err := storage.CreateSkill("guide", ""); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(storage.Path, "guide", "SKILL.md")
+	writeSkill(t, path, strings.Repeat("body\n", 50))
+	if err := storage.UpdateSkill("guide", "Make a long diff"); err != nil {
+		t.Fatal(err)
+	}
+	m := testModel(home, project, storage)
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 25})
+	press(m, "3", "4", "j")
+	hash, offset := m.selectedVersion().Hash, m.previewOffset
+	if offset == 0 {
+		t.Fatal("test setup did not scroll")
+	}
+	writeSkill(t, path, "new snapshot")
+	if err := storage.UpdateSkill("guide", "New version"); err != nil {
+		t.Fatal(err)
+	}
+	deliver(m, m.scan(true)())
+	if m.cursor[versionsPane] != 1 || m.selectedVersion().Hash != hash || m.previewOffset != offset ||
+		!strings.Contains(m.diff, "Make a long diff") {
+		t.Fatalf("selection reset: version %d %+v offset %d", m.cursor[versionsPane], m.selectedVersion(), m.previewOffset)
+	}
+}
+
+func TestQuitWaitsForMutation(t *testing.T) {
+	home, project, storage := newTestPaths(t)
+	m := testModel(home, project, storage)
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 25})
+	operation := m.perform("Saving", func() error { return nil })
+	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("q")})
+	if cmd != nil || !strings.Contains(m.View(), operationInProgress) {
+		t.Fatalf("quit while saving: command=%v, status=%q", cmd != nil, m.status)
+	}
+	deliver(m, operation())
+	_, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("q")})
+	if cmd == nil {
+		t.Fatal("quit remained blocked after saving")
+	}
+}
+
+func TestImportPrefersHighlightedAgentInSelectedScope(t *testing.T) {
+	home, project, storage := newTestPaths(t)
+	global := filepath.Join(home, ".claude", "skills", "guide.md")
+	selected := filepath.Join(project, ".cursor", "skills", "guide.md")
+	for _, path := range []string{global, selected} {
+		writeSkill(t, path, "# Identical copies")
+	}
+	m := testModel(home, project, storage)
+	press(m, "2", "g", "j", "j", "i")
+	if info, err := os.Lstat(selected); err != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("highlighted project copy was not adopted: %v, %v", info, err)
+	}
+	if info, err := os.Lstat(global); err != nil || !info.Mode().IsRegular() {
+		t.Fatalf("global copy was modified: %v, %v", info, err)
+	}
+}
+
+func TestCreateRenameAndDeleteDialogs(t *testing.T) {
+	home, project, storage := newTestPaths(t)
+	m := testModel(home, project, storage)
+	press(m, "n", "guide")
+	special(m, tea.KeyEnter)
+	if skill := m.selectedSkill(); skill == nil || skill.Name != "guide" {
+		t.Fatalf("create did not select skill: %+v", skill)
+	}
+	press(m, "R")
+	special(m, tea.KeyCtrlU)
+	press(m, "renamed")
+	special(m, tea.KeyEnter)
+	if key := storeKey(m.selectedSkill()); key != "renamed" {
+		t.Fatalf("renamed key = %s", key)
+	}
+	press(m, "x", "n")
+	if m.selectedSkill() == nil {
+		t.Fatal("cancelled delete removed skill")
+	}
+	press(m, "x", "y")
+	if m.selectedSkill() != nil {
+		t.Fatal("confirmed delete did not remove skill")
+	}
+}

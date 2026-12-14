@@ -1,0 +1,354 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestCommandHelpUsageAndPartialBulkOutput(t *testing.T) {
+	for command := range commandUsage {
+		for _, flag := range []string{"--help", "-h"} {
+			var out bytes.Buffer
+			if err := run([]string{command, flag}, &out, &out); err != nil || !strings.Contains(out.String(), command) {
+				t.Fatalf("%s %s: %q, %v", command, flag, out.String(), err)
+			}
+		}
+	}
+	for _, args := range [][]string{{"unknown"}, {"list", "--unknown"}, {"delete"}, {"share", "guide", "--agent", "all", "--scope", "bad"}} {
+		var usage usageError
+		if err := run(args, io.Discard, io.Discard); !errors.As(err, &usage) {
+			t.Fatalf("%v must be a usage error: %v", args, err)
+		}
+	}
+	store, project := filepath.Join(t.TempDir(), "store"), t.TempDir()
+	args := []string{"--store", store, "--dir", project}
+	if err := run(append(args, "create", "guide"), io.Discard, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	conflicting := filepath.Join(project, ".cursor", "skills", "guide")
+	if err := os.MkdirAll(conflicting, 0700); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	err := run(append(args, "share", "guide", "--agent", "all", "--scope", "project", "--json"), &out, io.Discard)
+	var results []struct{ Agent, Error string }
+	if decodeErr := json.Unmarshal(out.Bytes(), &results); err == nil || decodeErr != nil || len(results) != 9 {
+		t.Fatalf("partial share: %s, %v, %v", out.String(), err, decodeErr)
+	}
+	if results[0].Error != "" || results[2].Agent != "cursor" || results[2].Error == "" {
+		t.Fatalf("unexpected target results: %+v", results)
+	}
+}
+
+func TestExplicitPathAndDuplicateJSON(t *testing.T) {
+	home, project, store := t.TempDir(), t.TempDir(), filepath.Join(t.TempDir(), "store")
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	args := []string{"--store", store, "--dir", project}
+	claude, pi := filepath.Join(home, ".claude", "skills", "deploy.md"), filepath.Join(project, ".pi", "skills", "deploy.md")
+	for path, body := range map[string]string{claude: "Claude", pi: "Pi"} {
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("---\nname: deploy\n---\n"+body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := run(append(args, "import", pi), io.Discard, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if err := run(append(args, "show", claude), &out, io.Discard); err != nil || !strings.Contains(out.String(), "Claude") {
+		t.Fatalf("explicit path redirected: %q, %v", out.String(), err)
+	}
+	out.Reset()
+	if err := run(append(args, "duplicate", "deploy", "copy", "--json"), &out, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	var result map[string]string
+	if err := json.Unmarshal(out.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	content, err := os.ReadFile(filepath.Join(result["path"], "SKILL.md"))
+	if err != nil || !strings.Contains(string(content), "name: copy\n---\nPi") {
+		t.Fatalf("duplicate: %q, %v", content, err)
+	}
+}
+
+func TestListReportsStoreMetadataWithoutChangingJSON(t *testing.T) {
+	path := t.TempDir()
+	for file, content := range map[string]string{".lazyskill-links.json": "invalid", ".lazyskill-journal.json": "{}"} {
+		if err := os.WriteFile(filepath.Join(path, file), []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var out, stderr bytes.Buffer
+	if err := run([]string{"list", "--store", path, "--dir", t.TempDir(), "--json"}, &out, &stderr); err != nil {
+		t.Fatal(err)
+	}
+	if !json.Valid(out.Bytes()) || !strings.Contains(stderr.String(), "corrupt link registry") || !strings.Contains(stderr.String(), "pending recovery") {
+		t.Fatalf("list stdout=%q stderr=%q", out.String(), stderr.String())
+	}
+}
+
+func TestDoctorRegistryRecoveryAcrossProjects(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("USERPROFILE", t.TempDir())
+	for _, scenario := range []string{"valid", "stale", "missing snapshot", "corrupt snapshot", "missing primary"} {
+		t.Run(scenario, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "store")
+			projectA, projectB := t.TempDir(), t.TempDir()
+			command := func(project string, args ...string) error {
+				return run(append(args, "--dir", project, "--store", path), io.Discard, io.Discard)
+			}
+			mustRun := func(project string, args ...string) {
+				t.Helper()
+				if err := command(project, args...); err != nil {
+					t.Fatalf("%v: %v", args, err)
+				}
+			}
+			mustRun(projectA, "create", "guide")
+			mustRun(projectB, "share", "guide", "--agent", "cursor", "--scope", "project")
+			registry := filepath.Join(path, ".lazyskill-links.json")
+			lkg := registry + ".lkg"
+			original, err := os.ReadFile(registry)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if data, err := os.ReadFile(lkg); err != nil || !bytes.Equal(data, original) {
+				t.Fatalf("snapshot does not match saved registry: %s, %v", data, err)
+			}
+			const corrupt = "{broken"
+			var lateManifest string
+			if scenario == "stale" {
+				lateProject := t.TempDir()
+				mustRun(lateProject, "share", "guide", "--agent", "cursor", "--scope", "project")
+				lateManifest = filepath.Join(lateProject, ".cursor", "skills", "guide", "SKILL.md")
+				if err := os.WriteFile(lkg, original, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if scenario == "missing primary" {
+				if err := os.Remove(registry); err != nil {
+					t.Fatal(err)
+				}
+				if err := command(projectA, "rename", "guide", "renamed", "--force"); err == nil || !strings.Contains(err.Error(), "recovery required") {
+					t.Fatalf("write with missing primary should require recovery: %v", err)
+				}
+				for _, subcommand := range []string{"doctor", "list"} {
+					var out, stderr bytes.Buffer
+					if err := run([]string{subcommand, "--dir", projectA, "--store", path}, &out, &stderr); err != nil {
+						t.Fatal(err)
+					}
+					if !strings.Contains(out.String()+stderr.String(), "recovery required") {
+						t.Fatalf("%s did not report missing primary: stdout=%q stderr=%q", subcommand, &out, &stderr)
+					}
+				}
+				if _, err := os.Stat(registry); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("registry recreated before repair: %v", err)
+				}
+			} else if err := os.WriteFile(registry, []byte(corrupt), 0600); err != nil {
+				t.Fatal(err)
+			}
+			switch scenario {
+			case "missing snapshot":
+				if err := os.Remove(lkg); err != nil {
+					t.Fatal(err)
+				}
+			case "corrupt snapshot":
+				if err := os.WriteFile(lkg, []byte("{\"incomplete\":null}"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			mustRun(projectA, "doctor", "--fix")
+			if data, err := os.ReadFile(registry + ".bak"); scenario == "missing primary" {
+				if !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("unexpected backup for missing primary: %q, %v", data, err)
+				}
+			} else if err != nil || string(data) != corrupt {
+				t.Fatalf("corrupt registry backup = %q, %v", data, err)
+			}
+			link := filepath.Join(projectB, ".cursor", "skills", "guide")
+			restored := scenario != "missing snapshot" && scenario != "corrupt snapshot"
+			if restored {
+				var expected map[string]any
+				if err := json.Unmarshal(original, &expected); err != nil {
+					t.Fatal(err)
+				}
+				expected["incomplete"] = true
+				data, err := json.Marshal(expected)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if live, err := os.ReadFile(registry); err != nil || !bytes.Equal(bytes.TrimSpace(live), data) {
+					t.Fatalf("registry did not restore B's link as incomplete: %s, %v", live, err)
+				}
+			}
+			for _, args := range [][]string{{"rename", "guide", "renamed"}, {"delete", "guide"}} {
+				if err := command(projectA, args...); err == nil || !strings.Contains(err.Error(), "link registry is incomplete") || !strings.Contains(err.Error(), "--force") {
+					t.Fatalf("%v should refuse with a warning: %v", args, err)
+				}
+			}
+			if _, err := os.Stat(filepath.Join(link, "SKILL.md")); err != nil {
+				t.Fatalf("refused operations broke B's link: %v", err)
+			}
+			if lateManifest != "" {
+				if _, err := os.Stat(lateManifest); err != nil {
+					t.Fatalf("refused operations broke the unrecorded late link: %v", err)
+				}
+			}
+			mustRun(projectA, "rename", "guide", "renamed", "--force")
+			if restored {
+				if data, err := os.ReadFile(filepath.Join(link, "SKILL.md")); err != nil || !strings.Contains(string(data), "name: renamed") {
+					t.Fatalf("B's restored link did not follow forced rename: %q, %v", data, err)
+				}
+				if data, err := os.ReadFile(lkg); err != nil || !strings.Contains(string(data), `:"renamed"`) {
+					t.Fatalf("snapshot did not follow rename: %s, %v", data, err)
+				}
+			}
+			if err := command(projectA, "delete", "renamed"); err == nil || !strings.Contains(err.Error(), "link registry is incomplete") {
+				t.Fatalf("forced rename lost the incomplete guard: %v", err)
+			}
+			mustRun(projectA, "delete", "renamed", "--force")
+			if _, err := os.Stat(filepath.Join(path, "renamed")); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("forced delete left the skill: %v", err)
+			}
+			for _, file := range []string{registry, lkg} {
+				if data, err := os.ReadFile(file); err != nil || string(data) != "{\"incomplete\":true}\n" {
+					t.Fatalf("%s lost incomplete state: %q, %v", file, data, err)
+				}
+			}
+		})
+	}
+}
+
+func TestVersion(t *testing.T) {
+	t.Setenv("HOME", "")
+	var output bytes.Buffer
+	if err := run([]string{"version"}, &output, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if got := output.String(); got != "lazyskill "+version+"\n" {
+		t.Fatalf("version = %q", got)
+	}
+}
+
+func TestList(t *testing.T) {
+	home, project, store := t.TempDir(), t.TempDir(), t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	for _, path := range []string{
+		filepath.Join(home, ".gemini/config/skills/guide/SKILL.md"),
+		filepath.Join(project, ".pi/skills/guide.md"),
+		filepath.Join(store, "guide/SKILL.md"),
+		filepath.Join(store, "stored-only/SKILL.md"),
+	} {
+		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("Skill"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var output bytes.Buffer
+	if err := run([]string{"--store", store, "list", "--dir", project}, &output, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(output.String()), "\n")
+	if len(lines) != 4 || strings.Join(strings.Fields(lines[0]), " ") != "Name Store Scopes Agents" ||
+		strings.Join(strings.Fields(lines[1]), " ") != "guide yes - -" ||
+		strings.Join(strings.Fields(lines[2]), " ") != "guide no global, project Antigravity, Pi" ||
+		strings.Join(strings.Fields(lines[3]), " ") != "stored-only yes - -" {
+		t.Fatalf("unexpected list:\n%s", output.String())
+	}
+}
+
+func TestEmptyListAndErrors(t *testing.T) {
+	home, project := t.TempDir(), t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	var output bytes.Buffer
+	if err := run([]string{"list", "--dir", project}, &output, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(strings.Fields(output.String()), " ") != "Name Store Scopes Agents" {
+		t.Fatalf("empty list = %q", output.String())
+	}
+	for _, args := range [][]string{{"unknown"}, {"list", "extra"}, {"list", "--dir", filepath.Join(project, "missing")}} {
+		if err := run(args, io.Discard, io.Discard); err == nil {
+			t.Errorf("expected an error for %v", args)
+		}
+	}
+}
+
+func TestLifecycleCLIJSON(t *testing.T) {
+	home, project, store := t.TempDir(), t.TempDir(), filepath.Join(t.TempDir(), "store")
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	call := func(args ...string) string {
+		t.Helper()
+		var out bytes.Buffer
+		if err := run(append([]string{"--dir", project, "--store", store, "--json"}, args...), &out, io.Discard); err != nil {
+			t.Fatal(err)
+		}
+		if !json.Valid(out.Bytes()) {
+			t.Fatalf("%v produced invalid JSON: %s", args, out.String())
+		}
+		return strings.TrimSpace(out.String())
+	}
+	if got := call("list"); got != "[]" {
+		t.Fatalf("empty list: %s", got)
+	}
+	if got := call("doctor"); got != "[]" {
+		t.Fatalf("empty doctor: %s", got)
+	}
+	call("create", "guide", "--description", "A test skill")
+	if got := call("show", "guide"); !strings.Contains(got, "A test skill") {
+		t.Fatalf("show: %s", got)
+	}
+	if got := call("history", "guide"); !strings.Contains(got, "Create skill guide") {
+		t.Fatalf("history: %s", got)
+	}
+	call("rename", "guide", "renamed")
+	call("delete", "renamed")
+	var usage usageError
+	if err := run([]string{"list", "--bad-flag"}, io.Discard, io.Discard); !errors.As(err, &usage) {
+		t.Fatalf("expected usage error for invalid flag, got %v", err)
+	}
+}
+
+func TestShowBySecondInstallationPath(t *testing.T) {
+	home, project := t.TempDir(), t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	first := filepath.Join(home, ".claude", "skills", "guide.md")
+	second := filepath.Join(project, ".cursor", "skills", "guide.md")
+	for _, path := range []string{first, second} {
+		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("same content"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var out bytes.Buffer
+	if err := run([]string{"--dir", project, "show", second}, &out, io.Discard); err != nil || out.String() != "same content\n" {
+		t.Fatalf("show by second installation = %q, %v", out.String(), err)
+	}
+}
+
+func TestTrailingValueFlagRequiresArgument(t *testing.T) {
+	for _, args := range [][]string{{"list", "--dir"}, {"list", "--dir", "--"}} {
+		var usage usageError
+		err := run(args, io.Discard, io.Discard)
+		if !errors.As(err, &usage) || !strings.Contains(err.Error(), "flag needs an argument: -dir") {
+			t.Fatalf("%v = %v; expected missing argument usage error", args, err)
+		}
+	}
+}

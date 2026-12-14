@@ -1,0 +1,693 @@
+package tui
+
+import (
+	"context"
+	"path/filepath"
+	"strings"
+	"time"
+
+	tea "github.com/charmbracelet/bubbletea"
+
+	"github.com/fxckcode/lazyskill/internal/agents"
+	"github.com/fxckcode/lazyskill/internal/store"
+)
+
+type pane int
+
+const operationInProgress = "Operation in progress, please wait..."
+
+const (
+	skillsPane pane = iota
+	agentsPane
+	versionsPane
+	previewPane
+	paneCount
+)
+
+type Model struct {
+	home, project string
+	store         *store.Store
+
+	skills              []agents.Skill
+	matches             []int
+	versions            []store.Version
+	focus               pane
+	cursor              [paneCount]int
+	scope               string
+	query               string
+	filter              bool
+	help                bool
+	tabs                int
+	origin              pane
+	dirty               map[string]bool
+	dialog              *dialog
+	loading             bool
+	scanID              int
+	cancel              context.CancelFunc
+	busy                string
+	selectNext          string
+	baseHash, baseSkill string
+	previewCmd          tea.Cmd
+	previewCancel       context.CancelFunc
+	queryCancel         context.CancelFunc
+	previewID, queryID  int
+	reading, checking   bool
+
+	width, height int
+	previewOffset int
+	helpOffset    int
+	diff          string
+	status        string
+	failed        bool
+}
+
+func New(home, project string, storage *store.Store) *Model {
+	return &Model{home: home, project: project, store: storage, scope: agents.Global, loading: true}
+}
+
+func (m *Model) Init() tea.Cmd { return func() tea.Msg { return startScan{} } }
+
+func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	model, cmd := m.update(msg)
+	pending := m.previewCmd
+	m.previewCmd = nil
+	return model, tea.Sequence(pending, cmd)
+}
+
+type previewResult struct {
+	id, offset int
+	history    bool
+	versions   []store.Version
+	hash, diff string
+	err        error
+}
+
+type queryResult struct {
+	id    int
+	apply func(*Model)
+}
+
+func (m *Model) queryStore(run func(context.Context) func(*Model)) tea.Cmd {
+	if m.queryCancel != nil {
+		m.queryCancel()
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	m.queryCancel = cancel
+	m.queryID++
+	m.checking = true
+	id := m.queryID
+	return func() tea.Msg { return queryResult{id, run(ctx)} }
+}
+
+func (m *Model) cancelReads() {
+	if m.previewCancel != nil {
+		m.previewCancel()
+	}
+	if m.queryCancel != nil {
+		m.queryCancel()
+	}
+	m.previewID++
+	m.queryID++
+	m.reading, m.checking = false, false
+}
+
+func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch msg := msg.(type) {
+	case startScan:
+		return m, scheduleRefresh(m.refresh())
+	case scheduledScan:
+		m.update(msg.scanResult)
+		return m, tick()
+	case queryResult:
+		if msg.id == m.queryID {
+			m.checking = false
+			msg.apply(m)
+		}
+	case previewResult:
+		if msg.id == m.previewID {
+			m.reading = false
+			if msg.err != nil {
+				m.setStatus("Load preview failed", msg.err)
+			} else if msg.history {
+				m.versions = msg.versions
+				for i, version := range m.versions {
+					if version.Hash == msg.hash {
+						m.cursor[versionsPane] = i
+						break
+					}
+				}
+				m.loadDiffAt(msg.offset)
+			} else {
+				m.diff = msg.diff
+				m.previewOffset = min(msg.offset, m.previewLimit())
+			}
+		}
+	case scanResult:
+		if msg.id == m.scanID {
+			m.loading = false
+			if msg.err != nil {
+				m.setStatus("Scan failed", msg.err)
+			} else {
+				selected := m.selectedSkill()
+				offset, hash := m.previewOffset, ""
+				if version := m.selectedVersion(); version != nil {
+					hash = version.Hash
+				}
+				identity := ""
+				if selected != nil {
+					identity = selected.Identity()
+				}
+				if m.selectNext != "" {
+					selected = &agents.Skill{InStore: true, StorePath: m.selectNext}
+					m.selectNext = ""
+				}
+				m.skills, m.dirty = msg.skills, msg.dirty
+				m.selectFiltered(selected)
+				if skill := m.selectedSkill(); !msg.periodic || skill == nil || skill.Identity() != identity {
+					offset, hash = 0, ""
+				}
+				m.loadVersionsAt(hash, offset)
+			}
+		}
+	case refreshTick:
+		if m.dialog == nil && !m.help && !m.filter && !m.loading && !m.checking && !m.reading && m.busy == "" {
+			return m, scheduleRefresh(m.scan(true))
+		}
+		return m, tick()
+	case editorResult:
+		m.setStatus("Editor closed", msg.err)
+		return m, m.refresh()
+	case operationResult:
+		m.busy = ""
+		if msg.retryIncomplete != nil {
+			m.selectNext = ""
+			m.dialog = &dialog{
+				title: "Incomplete link registry", confirm: true,
+				detail: "Links in other projects may become dangling.\n" + msg.text + " anyway? (y/n)",
+				submit: func(string) tea.Cmd { return msg.retryIncomplete() },
+			}
+			return m, nil
+		}
+		m.setStatus(msg.text, msg.err)
+		if msg.err != nil {
+			m.selectNext = ""
+		}
+		return m, m.refresh()
+	case tea.MouseMsg:
+		switch msg.Button {
+		case tea.MouseButtonWheelUp:
+			m.scrollPreview(-3)
+		case tea.MouseButtonWheelDown:
+			m.scrollPreview(3)
+		}
+	case tea.WindowSizeMsg:
+		m.width, m.height = msg.Width, msg.Height
+		m.previewOffset = min(m.previewOffset, m.previewLimit())
+		m.helpOffset = min(m.helpOffset, m.helpLimit())
+	case tea.KeyMsg:
+		key := msg.String()
+		if key == "ctrl+c" || (key == "q" && !m.filter && m.dialog == nil) {
+			if m.busy != "" {
+				m.setStatus(operationInProgress, nil)
+				return m, nil
+			}
+			if m.cancel != nil {
+				m.cancel()
+			}
+			m.cancelReads()
+			return m, tea.Quit
+		}
+		if m.dialog != nil {
+			return m, m.handleDialog(msg)
+		}
+		if m.busy != "" && strings.Contains("i u n R x e D S r s c enter I U y z  ", key) {
+			return m, nil
+		}
+		if m.help {
+			switch key {
+			case "?", "esc":
+				m.help = false
+			case "j", "J", "down":
+				m.helpOffset = min(m.helpOffset+1, m.helpLimit())
+			case "k", "K", "up":
+				m.helpOffset = max(0, m.helpOffset-1)
+			case "pgdown":
+				m.helpOffset = min(m.helpOffset+m.helpRows(), m.helpLimit())
+			case "pgup":
+				m.helpOffset = max(0, m.helpOffset-m.helpRows())
+			}
+			return m, nil
+		}
+		if m.filter {
+			m.typeFilter(msg)
+			return m, nil
+		}
+		switch key {
+		case "1", "2", "3", "4":
+			m.setFocus(pane(key[0] - '1'))
+		case "tab":
+			m.setFocus((m.focus + 1) % paneCount)
+		case "shift+tab":
+			m.setFocus((m.focus + paneCount - 1) % paneCount)
+		case "j", "down":
+			if m.focus == previewPane {
+				m.scrollPreview(1)
+			} else {
+				m.move(1)
+			}
+		case "k", "up":
+			if m.focus == previewPane {
+				m.scrollPreview(-1)
+			} else {
+				m.move(-1)
+			}
+		case "J":
+			m.scrollPreview(1)
+		case "K":
+			m.scrollPreview(-1)
+		case "pgdown":
+			m.scrollPreview(m.previewRows())
+		case "pgup":
+			m.scrollPreview(-m.previewRows())
+		case "?":
+			m.help, m.helpOffset = true, 0
+		case "!":
+			if m.failed {
+				m.dialog = &dialog{title: "Error details", detail: m.status}
+			}
+		case "[", "]":
+			delta := 1
+			if key == "[" {
+				delta = -1
+			}
+			m.tabs = (m.tabs + delta + 3) % 3
+			m.previewOffset = 0
+			m.loadDiff()
+		case "/":
+			m.setFocus(skillsPane)
+			m.filter = true
+		case "esc":
+			if m.checking || m.reading {
+				m.cancelReads()
+				m.setStatus("Store read canceled", nil)
+			}
+			if m.loading && m.cancel != nil {
+				m.cancel()
+				m.scanID++
+				m.loading = false
+				m.setStatus("Scan canceled", nil)
+			}
+			if m.focus == skillsPane && m.query != "" {
+				selected := m.selectedSkill()
+				m.query = ""
+				m.applyFilter(selected)
+			}
+		case "g":
+			if m.scope == agents.Global {
+				m.scope = agents.Project
+			} else {
+				m.scope = agents.Global
+			}
+			m.setStatus("Sharing scope: "+m.scope, nil)
+		case "i":
+			return m, m.importSkill()
+		case "u":
+			return m, m.snapshotDialog()
+		case "n":
+			m.newDialog()
+		case "R":
+			m.renameDialog()
+		case "y":
+			m.duplicateDialog()
+		case "x":
+			m.deleteDialog()
+		case "e":
+			return m, m.editSkill()
+		case "D":
+			return m, m.doctorDialog()
+		case "z":
+			return m, m.undoDialog()
+		case "I":
+			m.installDialog()
+		case "U":
+			return m, m.upstreamUpdate()
+		case "v":
+			skill, version := m.selectedSkill(), m.selectedVersion()
+			if m.origin == versionsPane && skill != nil && version != nil {
+				if m.baseHash != "" {
+					m.baseHash = ""
+					m.setStatus("Cleared version comparison", nil)
+				} else {
+					m.baseHash, m.baseSkill = version.Hash, storeKey(skill)
+					m.setStatus("Compare from "+version.ShortHash, nil)
+				}
+				m.tabs, m.previewOffset = 1, 0
+				m.loadDiff()
+			}
+		case "S":
+			m.batchDialog()
+		case "r":
+			m.setStatus("Rescanned skills", nil)
+			return m, m.refresh()
+		case "s", " ":
+			if m.focus == agentsPane {
+				return m, m.toggleShare()
+			}
+		case "enter", "c":
+			if m.focus == versionsPane {
+				m.restoreDialog()
+			}
+		}
+	}
+	return m, nil
+}
+
+func (m *Model) typeFilter(msg tea.KeyMsg) {
+	selected := m.selectedSkill()
+	switch msg.Type {
+	case tea.KeyEnter, tea.KeyEsc:
+		m.filter = false
+		return
+	case tea.KeyBackspace:
+		runes := []rune(m.query)
+		if len(runes) > 0 {
+			m.query = string(runes[:len(runes)-1])
+		}
+	case tea.KeySpace:
+		m.query += " "
+	case tea.KeyRunes:
+		m.query += string(msg.Runes)
+	default:
+		return
+	}
+	m.applyFilter(selected)
+}
+
+func (m *Model) setFocus(focus pane) {
+	if focus != previewPane {
+		m.origin = focus
+	}
+	if focus != m.focus {
+		m.previewOffset = 0
+	}
+	if focus == versionsPane {
+		m.tabs = 1
+	} else if m.focus == versionsPane && focus != previewPane {
+		m.tabs = 0
+	}
+	m.focus = focus
+	m.loadDiff()
+}
+
+func (m *Model) move(delta int) {
+	var count int
+	switch m.focus {
+	case skillsPane:
+		count = len(m.matches)
+	case agentsPane:
+		count = len(agents.Supported)
+	case versionsPane:
+		count = len(m.versions)
+	}
+	next := clampCursor(m.cursor[m.focus]+delta, count)
+	if next == m.cursor[m.focus] {
+		return
+	}
+	m.cursor[m.focus] = next
+	switch m.focus {
+	case skillsPane:
+		m.loadVersions()
+	case versionsPane:
+		m.previewOffset = 0
+		m.loadDiff()
+	}
+}
+
+func clampCursor(cursor, count int) int {
+	return max(0, min(cursor, count-1))
+}
+
+func (m *Model) selectedSkill() *agents.Skill {
+	if len(m.matches) == 0 {
+		return nil
+	}
+	return &m.skills[m.matches[m.cursor[skillsPane]]]
+}
+
+func (m *Model) selectedVersion() *store.Version {
+	if len(m.versions) == 0 {
+		return nil
+	}
+	return &m.versions[m.cursor[versionsPane]]
+}
+
+type startScan struct{}
+type refreshTick struct{}
+type scanResult struct {
+	id       int
+	periodic bool
+	skills   []agents.Skill
+	dirty    map[string]bool
+	err      error
+}
+
+type scheduledScan struct{ scanResult }
+
+func scheduleRefresh(scan tea.Cmd) tea.Cmd {
+	return func() tea.Msg { return scheduledScan{scan().(scanResult)} }
+}
+
+func tick() tea.Cmd {
+	return tea.Tick(5*time.Second, func(time.Time) tea.Msg { return refreshTick{} })
+}
+
+func (m *Model) refresh() tea.Cmd {
+	return m.scan(false)
+}
+
+func (m *Model) scan(periodic bool) tea.Cmd {
+	if m.cancel != nil {
+		m.cancel()
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	m.cancel = cancel
+	m.scanID++
+	m.loading = true
+	id, home, project, storage := m.scanID, m.home, m.project, m.store
+	return func() tea.Msg {
+		skills, err := agents.ScanContext(ctx, home, project, storage.Path)
+		result := scanResult{id: id, periodic: periodic, skills: skills, dirty: make(map[string]bool), err: err}
+		for _, skill := range skills {
+			if ctx.Err() != nil {
+				break
+			}
+			if skill.InStore {
+				changed, err := storage.IsDirtyContext(ctx, storeKey(&skill))
+				result.dirty[skill.StorePath] = changed
+				if err != nil {
+					result.err = err
+					break
+				}
+			}
+		}
+		return result
+	}
+}
+
+func (m *Model) applyFilter(selected *agents.Skill) {
+	m.selectFiltered(selected)
+	m.loadVersions()
+}
+
+func (m *Model) selectFiltered(selected *agents.Skill) {
+	query := strings.ToLower(strings.TrimSpace(m.query))
+	m.matches = m.matches[:0]
+	match, pathMatch := -1, -1
+	for i, skill := range m.skills {
+		if !strings.Contains(strings.ToLower(skill.Name+" "+skill.Description), query) {
+			continue
+		}
+		if selected != nil {
+			if skill.Name == selected.Name {
+				match = len(m.matches)
+			}
+			if skill.Identity() == selected.Identity() {
+				pathMatch = len(m.matches)
+			}
+		}
+		m.matches = append(m.matches, i)
+	}
+	if pathMatch >= 0 {
+		m.cursor[skillsPane] = pathMatch
+	} else if match >= 0 {
+		m.cursor[skillsPane] = match
+	} else {
+		m.cursor[skillsPane] = 0
+	}
+}
+
+func (m *Model) loadVersions() {
+	m.loadVersionsAt("", 0)
+}
+
+func (m *Model) startPreview() (context.Context, int) {
+	if m.previewCancel != nil {
+		m.previewCancel()
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	m.previewCancel = cancel
+	m.previewID++
+	m.reading = false
+	return ctx, m.previewID
+}
+
+func (m *Model) loadVersionsAt(hash string, offset int) {
+	ctx, id := m.startPreview()
+	m.versions = nil
+	m.diff = ""
+	m.cursor[versionsPane], m.previewOffset = 0, 0
+	skill := m.selectedSkill()
+	if skill == nil || !skill.InStore {
+		m.previewOffset = min(offset, m.previewLimit())
+		return
+	}
+	key, storage := storeKey(skill), m.store
+	m.reading = true
+	m.previewCmd = func() tea.Msg {
+		versions, err := storage.HistoryContext(ctx, key)
+		return previewResult{id: id, history: true, versions: versions, hash: hash, offset: offset, err: err}
+	}
+}
+
+func (m *Model) loadDiff() {
+	m.loadDiffAt(m.previewOffset)
+}
+
+func (m *Model) loadDiffAt(offset int) {
+	if m.reading && m.versions == nil && m.selectedSkill() != nil && m.selectedSkill().InStore {
+		return
+	}
+	ctx, id := m.startPreview()
+	m.diff = ""
+	skill, version := m.selectedSkill(), m.selectedVersion()
+	if skill == nil || !skill.InStore || m.tabs != 1 {
+		m.previewOffset = min(offset, m.previewLimit())
+		return
+	}
+	key, storage := storeKey(skill), m.store
+	run := func() (string, error) { return storage.WorkingDiffContext(ctx, key) }
+	if m.origin == versionsPane {
+		if version == nil {
+			return
+		}
+		base, hash := m.baseHash, version.Hash
+		if base != "" && m.baseSkill == key {
+			run = func() (string, error) { return storage.DiffRangeContext(ctx, key, base, hash) }
+		} else {
+			run = func() (string, error) { return storage.DiffContext(ctx, key, hash) }
+		}
+	} else {
+		run = func() (string, error) { return storage.WorkingDiffContext(ctx, key) }
+	}
+	m.reading = true
+	m.previewCmd = func() tea.Msg {
+		diff, err := run()
+		return previewResult{id: id, diff: diff, offset: offset, err: err}
+	}
+}
+
+func storeKey(skill *agents.Skill) string {
+	return filepath.Base(skill.StorePath)
+}
+
+func (m *Model) setStatus(text string, err error) {
+	m.status, m.failed = text, err != nil
+	if err != nil {
+		m.status += ": " + err.Error()
+	}
+}
+
+func (m *Model) importSkill() tea.Cmd {
+	skill := m.selectedSkill()
+	if skill == nil {
+		m.setStatus("No skill selected", nil)
+		return nil
+	}
+	if skill.InStore {
+		m.setStatus(skill.Name+" is already in the store", nil)
+		return nil
+	}
+	if len(skill.Installations) == 0 {
+		m.setStatus("No installation to import", nil)
+		return nil
+	}
+	source := skill.Installations[0]
+	if m.focus == agentsPane {
+		agent := agents.Supported[m.cursor[agentsPane]]
+		if installation := installationFor(skill, agent.ID, m.scope); installation != nil {
+			source = *installation
+		}
+	}
+	if source.Broken {
+		m.setStatus("Cannot import a broken installation", nil)
+		return nil
+	}
+	boundary := m.home
+	for _, agent := range agents.Supported {
+		if agent.ID == source.AgentID {
+			boundary = agent.SkillBoundary(m.home, m.project, source.Scope)
+			break
+		}
+	}
+	name, storage := skill.Name, m.store
+	return m.perform("Imported "+name, func() error { return storage.ImportSkill(name, source.Path, true, boundary) })
+}
+
+func installationFor(skill *agents.Skill, agentID, scope string) *agents.Installation {
+	if skill == nil {
+		return nil
+	}
+	var local *agents.Installation
+	for i := range skill.Installations {
+		installation := &skill.Installations[i]
+		if installation.AgentID == agentID && installation.Scope == scope {
+			if installation.PointsToStore {
+				return installation
+			}
+			local = installation
+		}
+	}
+	return local
+}
+
+func (m *Model) toggleShare() tea.Cmd {
+	skill := m.selectedSkill()
+	if skill == nil || !skill.InStore {
+		m.setStatus("Import a skill with i before sharing", nil)
+		return nil
+	}
+	agent := agents.Supported[m.cursor[agentsPane]]
+	dir := agent.SkillDir(m.home, m.project, m.scope)
+	if m.scope == agents.Project && filepath.Clean(dir) == filepath.Clean(agent.SkillDir(m.home, m.project, agents.Global)) {
+		m.setStatus("Press g to switch to global scope; the project and global skill directories are the same", nil)
+		return nil
+	}
+	boundary := agent.SkillBoundary(m.home, m.project, m.scope)
+	key, storage := storeKey(skill), m.store
+	installation := installationFor(skill, agent.ID, m.scope)
+	if installation != nil {
+		if installation.Broken {
+			m.setStatus("Broken link; use D to inspect and repair it", nil)
+			return nil
+		}
+		if !installation.PointsToStore {
+			m.setStatus("A local installation already exists for "+agent.Name, nil)
+			return nil
+		}
+		path := installation.Path
+		return m.perform("Unshared "+skill.Name+" from "+agent.Name, func() error {
+			return storage.UnshareInstallation(key, path, boundary)
+		})
+	}
+	return m.perform("Shared "+skill.Name+" with "+agent.Name, func() error { return storage.ShareToAgent(key, dir, boundary) })
+}

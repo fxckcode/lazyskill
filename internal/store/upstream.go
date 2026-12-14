@@ -1,0 +1,236 @@
+package store
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+)
+
+const sourceManifest = ".lazyskill-source.json"
+
+func isolateGit(cmd *exec.Cmd) {
+	for _, entry := range os.Environ() {
+		if !strings.HasPrefix(strings.ToUpper(entry), "GIT_") {
+			cmd.Env = append(cmd.Env, entry)
+		}
+	}
+	cmd.Env = append(cmd.Env, "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull,
+		"GIT_TERMINAL_PROMPT=0", "GIT_ATTR_NOSYSTEM=1", "GIT_CONFIG_COUNT=3",
+		"GIT_CONFIG_KEY_0=core.hooksPath", "GIT_CONFIG_VALUE_0="+os.DevNull,
+		"GIT_CONFIG_KEY_1=protocol.ext.allow", "GIT_CONFIG_VALUE_1=never",
+		"GIT_CONFIG_KEY_2=core.attributesFile", "GIT_CONFIG_VALUE_2="+os.DevNull)
+}
+
+func (s *Store) rejectSubmodules(revision string) error {
+	tree, err := s.git("ls-tree", "-rz", revision)
+	if err != nil {
+		return err
+	}
+	for _, entry := range strings.Split(tree, "\x00") {
+		mode, path, _ := strings.Cut(entry, "\t")
+		if strings.HasPrefix(mode, "160000 ") || strings.EqualFold(filepath.Base(path), ".gitmodules") {
+			return fmt.Errorf("upstream repositories with Git submodules are not supported: %s", path)
+		}
+	}
+	return nil
+}
+
+type Upstream struct {
+	URL    string `json:"url"`
+	Ref    string `json:"ref"`
+	Commit string `json:"commit"`
+	Pinned bool   `json:"pinned"`
+}
+
+func (s *Store) Upstream(name string) (Upstream, error) {
+	if err := validateName(name); err != nil {
+		return Upstream{}, err
+	}
+	root, err := os.OpenRoot(s.Path)
+	if err != nil {
+		return Upstream{}, err
+	}
+	defer root.Close()
+	data, err := root.ReadFile(filepath.Join(name, sourceManifest))
+	if err != nil {
+		return Upstream{}, err
+	}
+	var source Upstream
+	err = json.Unmarshal(data, &source)
+	return source, err
+}
+
+func (s *Store) InstallFromGit(url, ref, name string) error {
+	return s.lock(func() error {
+		if err := validateName(name); err != nil {
+			return err
+		}
+		if _, err := os.Lstat(filepath.Join(s.Path, name)); err == nil {
+			return fmt.Errorf("store path for %s already exists", name)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		return s.syncUpstream(name, Upstream{URL: url, Ref: ref})
+	})
+}
+
+func (s *Store) UpdateFromUpstream(name string) error {
+	return s.lock(func() error {
+		source, err := s.Upstream(name)
+		if err != nil {
+			return fmt.Errorf("read upstream for %s: %w", name, err)
+		}
+		if dirty, err := s.IsDirty(name); err != nil || dirty {
+			if err != nil {
+				return err
+			}
+			return fmt.Errorf("skill %s has unsaved changes; save a snapshot before updating", name)
+		}
+		if source.Pinned {
+			return nil
+		}
+		return s.syncUpstream(name, source)
+	})
+}
+
+func gitRemote(raw string) (string, error) {
+	if raw == "" || strings.ContainsAny(raw, "\r\n\x00") {
+		return "", errors.New("missing or invalid Git URL")
+	}
+	if info, err := os.Stat(raw); err == nil && info.IsDir() {
+		return filepath.Abs(raw)
+	}
+	if strings.HasPrefix(raw, "git@") && !strings.Contains(raw, "://") {
+		return raw, nil
+	}
+	parsed, err := url.Parse(raw)
+	if err == nil && parsed.Host != "" && (parsed.Scheme == "https" || parsed.Scheme == "ssh") &&
+		(parsed.User == nil || (parsed.Scheme == "ssh" && !strings.Contains(parsed.User.String(), ":"))) &&
+		parsed.RawQuery == "" && parsed.Fragment == "" {
+		return raw, nil
+	}
+	return "", errors.New("use a Git repository path, HTTPS URL without embedded credentials, or SSH URL")
+}
+
+func (s *Store) syncUpstream(name string, source Upstream) error {
+	remote, err := gitRemote(source.URL)
+	if err != nil {
+		return err
+	}
+	source.URL = remote
+	tmp, err := os.MkdirTemp("", "lazyskill-git-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(tmp)
+	work := filepath.Join(tmp, "checkout")
+	args := []string{"-c", "protocol.ext.allow=never", "clone", "--no-checkout", "-c", "core.autocrlf=false", "--", remote, work}
+	cmd := exec.Command("git", args...)
+	isolateGit(cmd)
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("clone upstream: %w: %s", err, strings.TrimSpace(string(output)))
+	}
+	repo := New(work)
+	repo.isolated = true
+	ref := source.Ref
+	if ref == "" {
+		ref = "HEAD"
+	}
+	lookup := ref
+	if strings.HasPrefix(ref, "refs/heads/") {
+		lookup = "refs/remotes/origin/" + strings.TrimPrefix(ref, "refs/heads/")
+	}
+	revision, err := repo.revision(lookup)
+	if err != nil && source.Ref != "" && !strings.HasPrefix(ref, "refs/") {
+		revision, err = repo.revision("refs/remotes/origin/" + ref)
+	}
+	if err != nil {
+		return err
+	}
+	if revision == source.Commit {
+		return nil
+	}
+	if err := repo.rejectSubmodules(revision); err != nil {
+		return err
+	}
+	if err := repo.snapshotAttributes(); err != nil {
+		return err
+	}
+	for _, config := range [][2]string{{"user.name", "lazyskill"}, {"user.email", "lazyskill@local"}, {"commit.gpgsign", "false"}} {
+		if _, err := repo.git("config", "--local", config[0], config[1]); err != nil {
+			return err
+		}
+	}
+	if source.Commit == "" {
+		if source.Ref != "" {
+			tag, tagErr := repo.revision("refs/tags/" + strings.TrimPrefix(ref, "refs/tags/"))
+			source.Pinned = (tagErr == nil && tag == revision) || (len(ref) >= 7 && strings.HasPrefix(revision, ref))
+		}
+		if _, err := repo.git("checkout", "--detach", revision); err != nil {
+			return err
+		}
+	} else {
+		base, err := repo.revision(source.Commit)
+		if err != nil {
+			return fmt.Errorf("previous upstream version is no longer available: %w", err)
+		}
+		if err := repo.rejectSubmodules(base); err != nil {
+			return err
+		}
+		if _, err := repo.git("checkout", "--detach", base); err != nil {
+			return err
+		}
+		entries, err := os.ReadDir(work)
+		if err != nil {
+			return err
+		}
+		for _, entry := range entries {
+			if entry.Name() != ".git" {
+				if err := os.RemoveAll(filepath.Join(work, entry.Name())); err != nil {
+					return err
+				}
+			}
+		}
+		local := filepath.Join(s.Path, name)
+		if err := copyTree(local, work); err != nil {
+			return err
+		}
+		if err := os.Remove(filepath.Join(work, sourceManifest)); err != nil {
+			return err
+		}
+		if _, err := repo.git("add", "-f", "-A"); err != nil {
+			return err
+		}
+		if _, err := repo.git("commit", "--allow-empty", "-m", "Local skill snapshot"); err != nil {
+			return err
+		}
+		if _, err := repo.git("merge", "--no-ff", "--no-edit", revision); err != nil {
+			return fmt.Errorf("upstream update could not be merged; stored skill was not changed: %w", err)
+		}
+	}
+	if err := os.Rename(filepath.Join(work, ".git"), filepath.Join(tmp, "upstream.git")); err != nil {
+		return err
+	}
+	source.Commit = revision
+	data, err := json.MarshalIndent(source, "", "  ")
+	if err != nil {
+		return err
+	}
+	file, err := os.OpenFile(filepath.Join(work, sourceManifest), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return fmt.Errorf("write reserved upstream metadata: %w", err)
+	}
+	_, err = file.Write(data)
+	if err := errors.Join(err, file.Close()); err != nil {
+		return err
+	}
+	destination := filepath.Join(s.Path, name)
+	_, err = os.Lstat(destination)
+	return s.importSkill(name, work, false, err == nil)
+}
