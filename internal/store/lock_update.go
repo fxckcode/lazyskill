@@ -40,8 +40,10 @@ type lockedSkill struct {
 	ref, commit, skillPath, skillName   string
 	folderHash, computedHash, hashScope string
 	installMode                         string
-	local                               skillslock.LocalLockEntry
-	global                              skillslock.GlobalLockEntry
+	// baseURL and digest locate and identify a well-known skill.
+	baseURL, digest string
+	local           skillslock.LocalLockEntry
+	global          skillslock.GlobalLockEntry
 }
 
 func projectSkill(key string, entry skillslock.LocalLockEntry) lockedSkill {
@@ -50,7 +52,7 @@ func projectSkill(key string, entry skillslock.LocalLockEntry) lockedSkill {
 		sourceType: entry.SourceType, source: entry.Source, sourceURL: entry.SourceURL,
 		ref: entry.Ref, commit: entry.Commit, skillPath: entry.SkillPath, skillName: entry.SkillName,
 		computedHash: entry.ComputedHash, hashScope: entry.ComputedHashScope,
-		installMode: entry.InstallMode, local: entry,
+		installMode: entry.InstallMode, baseURL: entry.SourceURL, digest: entry.WellKnownDigest, local: entry,
 	}
 }
 
@@ -59,7 +61,8 @@ func globalSkill(key string, entry skillslock.GlobalLockEntry) lockedSkill {
 		key: key, scope: agents.Global, managedBy: ManagedBySkillsGlobal,
 		sourceType: entry.SourceType, source: entry.Source, sourceURL: entry.SourceURL,
 		ref: entry.Ref, commit: entry.Commit, skillPath: entry.SkillPath, skillName: entry.SkillName,
-		folderHash: entry.SkillFolderHash, installMode: entry.InstallMode, global: entry,
+		folderHash: entry.SkillFolderHash, installMode: entry.InstallMode,
+		baseURL: entry.SourceBaseURL, digest: entry.WellKnownDigest, global: entry,
 	}
 }
 
@@ -166,6 +169,25 @@ func (l lockedSkill) gitSource() (remote, skillPath string, ok bool) {
 	return remote, skillPath, err == nil
 }
 
+// wellKnownSource returns where a well-known entry is published. As the skills
+// CLI does, only an entry that records its address and digest is followed.
+func (l lockedSkill) wellKnownSource() (string, bool) {
+	if l.sourceType != SourceWellKnown || l.baseURL == "" || l.digest == "" {
+		return "", false
+	}
+	base, _, err := normalizeWellKnownURL(l.baseURL)
+	return base, err == nil
+}
+
+// updatable reports whether the entry names a source that can be fetched again.
+func (l lockedSkill) updatable() bool {
+	if _, _, ok := l.gitSource(); ok {
+		return true
+	}
+	_, ok := l.wellKnownSource()
+	return ok
+}
+
 // installDirs returns the directories holding the files of the skill: the
 // canonical one, or the copies of a copy install that has no canonical one.
 func (l lockedSkill) installDirs(home, project string) []string {
@@ -241,24 +263,23 @@ func installedHash(dir, hashScope string) (string, error) {
 	return skillslock.ComputeSkillFolderHash(dir, "")
 }
 
-// covers reports whether the store already owns a locked skill: it has the same
-// key, or the canonical directory links into it.
-func (s *Store) covers(home, project string, locked lockedSkill, keys []string) bool {
-	if slices.ContainsFunc(keys, func(key string) bool {
-		return strings.EqualFold(key, locked.key) || strings.EqualFold(key, skillslock.SanitizeName(locked.key))
-	}) {
-		return true
-	}
+// storeOwner returns the stored skill that owns the files of a locked skill: the
+// one its canonical directory resolves into. A stored skill that merely has the
+// same name is another skill.
+func (s *Store) storeOwner(home, project string, locked lockedSkill) (string, bool) {
 	canonical := filepath.Join(agents.CanonicalSkillsDir(home, project, locked.scope), skillslock.SanitizeName(locked.key))
-	info, err := os.Lstat(canonical)
-	if err != nil {
-		return false
-	}
-	if _, isLink, err := skillslock.ReadLinkIfLink(info, canonical); err != nil || !isLink {
-		return false
-	}
 	target, err := skillslock.ResolveReal(canonical)
-	return err == nil && agents.StoreKeyForTarget(s.Path, target) != ""
+	if err != nil {
+		return "", false
+	}
+	key := agents.StoreKeyForTarget(s.Path, target)
+	return key, key != ""
+}
+
+// covers reports whether the store already owns a locked skill.
+func (s *Store) covers(home, project string, locked lockedSkill) bool {
+	_, ok := s.storeOwner(home, project, locked)
+	return ok
 }
 
 func (b *checkBatch) checkLocked(ctx context.Context, home, project string, locked lockedSkill) (result UpstreamCheckResult, err error) {
@@ -279,6 +300,18 @@ func (b *checkBatch) checkLocked(ctx context.Context, home, project string, lock
 	if locked.scope == agents.Project {
 		result.LockState = locked.lockState(project, dirs)
 		result.Dirty = result.LockState == skillslock.StateModified
+	}
+	if base, ok := locked.wellKnownSource(); ok {
+		result.URL, result.CurrentFolderHash = base, locked.digest
+		digest, err := b.wellKnownDigest(ctx, base, cmp.Or(locked.skillName, locked.key))
+		if err != nil {
+			return result, err
+		}
+		result.RemoteFolderHash, result.State = digest, CheckUpdateAvailable
+		if digest == locked.digest {
+			result.State = CheckUpToDate
+		}
+		return result, nil
 	}
 	remote, skillPath, ok := locked.gitSource()
 	if !ok {
@@ -358,6 +391,8 @@ func (b *checkBatch) lockedFolderUnchanged(ctx context.Context, remote, skillPat
 type lockedCandidate struct {
 	dir, commit, skillPath, version string
 	folderHash, computed            string
+	// digest and sourceURL are set for well-known skills.
+	digest, sourceURL string
 }
 
 // stageLocked builds the files the skills CLI would install from the remote.
@@ -388,6 +423,25 @@ func (b *checkBatch) stageLocked(ctx context.Context, locked lockedSkill, remote
 		if err := renameStagedSkill(candidate.dir, locked.key); err != nil {
 			return none, err
 		}
+	}
+	candidate.computed, err = installedHash(candidate.dir, locked.hashScope)
+	return candidate, err
+}
+
+// stageWellKnown builds the files of the published version of a well-known skill.
+func (b *checkBatch) stageWellKnown(ctx context.Context, locked lockedSkill, base string) (lockedCandidate, error) {
+	var none lockedCandidate
+	entry, err := b.wellKnownSkill(ctx, base, cmp.Or(locked.skillName, locked.key))
+	if err != nil {
+		return none, err
+	}
+	tmp, err := b.tempDir("stage-")
+	if err != nil {
+		return none, err
+	}
+	candidate := lockedCandidate{dir: filepath.Join(tmp, "skill"), sourceURL: entry.sourceURL()}
+	if candidate.digest, err = entry.materialize(ctx, candidate.dir); err != nil {
+		return none, err
 	}
 	candidate.computed, err = installedHash(candidate.dir, locked.hashScope)
 	return candidate, err
@@ -509,14 +563,14 @@ func renameStagedSkill(dir, name string) error {
 	return os.WriteFile(path, []byte(renamed), 0644)
 }
 
-// writableInstallDir resolves an install directory and refuses one that is a
-// link, is not a directory, or whose parents leave the scope.
-func writableInstallDir(boundary, dir string) (string, error) {
+// inspectInstallDir resolves an install directory, refusing one whose parents
+// leave the scope. info is nil when nothing is there.
+func inspectInstallDir(boundary, dir string) (full string, info os.FileInfo, isLink bool, err error) {
 	root, rel, err := scopedPath(boundary, dir)
 	if err != nil {
-		return "", err
+		return "", nil, false, err
 	}
-	full := filepath.Join(root.Name(), rel)
+	full = filepath.Join(root.Name(), rel)
 	root.Close()
 	// Junctions are not followed by the check above.
 	for parent := filepath.Dir(full); ; parent = filepath.Dir(parent) {
@@ -525,30 +579,42 @@ func writableInstallDir(boundary, dir string) (string, error) {
 			continue
 		}
 		if err != nil {
-			return "", err
+			return "", nil, false, err
 		}
 		base, err := resolvedAbs(boundary)
 		if err != nil {
-			return "", err
+			return "", nil, false, err
 		}
 		if !containsPath(base, resolved) {
-			return "", fmt.Errorf("path resolves outside %s: %s", boundary, dir)
+			return "", nil, false, fmt.Errorf("path resolves outside %s: %s", boundary, dir)
 		}
 		break
 	}
-	info, err := os.Lstat(full)
+	info, err = os.Lstat(full)
 	if errors.Is(err, os.ErrNotExist) {
-		return full, nil
+		return full, nil, false, nil
 	}
+	if err != nil {
+		return "", nil, false, err
+	}
+	_, isLink, err = skillslock.ReadLinkIfLink(info, full)
+	if err != nil {
+		return "", nil, false, err
+	}
+	return full, info, isLink, nil
+}
+
+// writableInstallDir resolves an install directory and refuses one that is a
+// link, is not a directory, or whose parents leave the scope.
+func writableInstallDir(boundary, dir string) (string, error) {
+	full, info, isLink, err := inspectInstallDir(boundary, dir)
 	if err != nil {
 		return "", err
 	}
-	if _, isLink, err := skillslock.ReadLinkIfLink(info, full); err != nil {
-		return "", err
-	} else if isLink {
+	if isLink {
 		return "", fmt.Errorf("%s is a link and is not managed by the skills lockfile; it was not changed", dir)
 	}
-	if !info.IsDir() {
+	if info != nil && !info.IsDir() {
 		return "", fmt.Errorf("%s is not a directory; it was not changed", dir)
 	}
 	return full, nil
@@ -640,7 +706,7 @@ func (r replacedDir) restore() error {
 }
 
 // UpdateLockedSkill updates, in place, a skill a skills lockfile tracks from a
-// Git source. A locally modified project skill needs force, as does replacing a
+// Git or well-known source. A locally modified project skill needs force, as does replacing a
 // folder that holds its own repository or lost its SKILL.md.
 func UpdateLockedSkill(home, project, scope, name string, force bool) (UpstreamUpdateResult, error) {
 	batch := newCheckBatch()
@@ -657,9 +723,13 @@ func (b *checkBatch) updateLocked(ctx context.Context, home, project, scope, nam
 	if err := validateLockName(locked.key); err != nil {
 		return result, err
 	}
-	remote, skillPath, ok := locked.gitSource()
-	if !ok {
-		return result, fmt.Errorf("%w: %q was not installed from a Git repository with a recorded skill path", ErrNoUpstream, locked.key)
+	remote, skillPath, isGit := locked.gitSource()
+	base, isWellKnown := locked.wellKnownSource()
+	switch {
+	case isWellKnown:
+		remote = base
+	case !isGit:
+		return result, fmt.Errorf("%w: %q was not installed from a Git repository with a recorded skill path or a well-known index", ErrNoUpstream, locked.key)
 	}
 	boundary := home
 	if scope == agents.Project {
@@ -685,7 +755,12 @@ func (b *checkBatch) updateLocked(ctx context.Context, home, project, scope, nam
 		return result, err
 	}
 	result = UpstreamUpdateResult{PreviousCommit: locked.commit, Commit: locked.commit, Ref: locked.ref, URL: remote}
-	candidate, err := b.stageLocked(ctx, locked, remote, skillPath)
+	var candidate lockedCandidate
+	if isWellKnown {
+		candidate, err = b.stageWellKnown(ctx, locked, base)
+	} else {
+		candidate, err = b.stageLocked(ctx, locked, remote, skillPath)
+	}
 	if err != nil {
 		return result, err
 	}
@@ -743,7 +818,10 @@ func (l lockedSkill) upToDate(dirs []string, candidate lockedCandidate, skillPat
 		installed = installed && hash == candidate.computed
 	}
 	if l.scope == agents.Project {
-		return installed && l.computedHash == candidate.computed
+		return installed && l.computedHash == candidate.computed && (candidate.digest == "" || l.digest == candidate.digest)
+	}
+	if candidate.digest != "" {
+		return l.digest == candidate.digest && (!force || installed)
 	}
 	recorded := candidate.computed
 	switch {
@@ -763,6 +841,16 @@ func (l lockedSkill) record(home, project string, candidate lockedCandidate, ski
 	path := l.skillPath
 	if !strings.EqualFold(candidate.skillPath, skillPath) {
 		path = candidate.skillPath
+	}
+	if candidate.digest != "" {
+		if l.scope == agents.Project {
+			entry := l.local
+			entry.ComputedHash, entry.WellKnownDigest = candidate.computed, candidate.digest
+			return skillslock.UpsertLocalLockEntries(project, map[string]skillslock.LocalLockEntry{l.key: entry})
+		}
+		entry := l.global
+		entry.SourceURL, entry.WellKnownDigest = candidate.sourceURL, candidate.digest
+		return skillslock.UpsertGlobalLockEntries(home, map[string]skillslock.GlobalLockEntry{l.key: entry})
 	}
 	if l.scope == agents.Project {
 		entry := l.local
@@ -794,30 +882,92 @@ func CheckLockedSkill(ctx context.Context, home, project, scope, name string) (U
 	return batch.checkLocked(ctx, home, project, locked)
 }
 
+// ErrAmbiguousTarget marks a name that two independent skills share.
+var ErrAmbiguousTarget = errors.New("ambiguous skill name")
+
+// UpdateSelector narrows ResolveUpdateTarget when a name is not enough.
+type UpdateSelector struct {
+	// Owner is "", TargetStore, or TargetSkills.
+	Owner string
+	// Scope is "", agents.Global, or agents.Project, and implies TargetSkills.
+	Scope string
+}
+
 // ResolveUpdateTarget tells who owns name: the store, else the project lockfile,
-// else the global one. A name nothing tracks is left to the store.
-func (s *Store) ResolveUpdateTarget(home, project, name string) (UpdateTarget, error) {
+// else the global one. A lockfile skill belongs to the store only when its
+// canonical directory resolves into it; a name that a stored skill shares with
+// an independent installed one is ambiguous. A name nothing tracks is left to
+// the store.
+func (s *Store) ResolveUpdateTarget(home, project, name string, selectors ...UpdateSelector) (UpdateTarget, error) {
+	var selector UpdateSelector
+	if len(selectors) != 0 {
+		selector = selectors[0]
+	}
 	stored := UpdateTarget{Key: name, ManagedBy: ManagedByLazyskill}
 	if err := validateLockName(name); err != nil {
 		return stored, err
 	}
-	if info, err := os.Lstat(filepath.Join(s.Path, name)); err == nil && info.IsDir() {
+	if selector.Owner == TargetStore {
 		return stored, nil
 	}
+	lockfileOnly := selector.Owner == TargetSkills || selector.Scope != ""
+	info, err := os.Lstat(filepath.Join(s.Path, name))
+	hasStored := err == nil && info.IsDir()
+
+	var first, independent *lockedSkill
 	for _, scope := range []string{agents.Project, agents.Global} {
-		locked, err := findLocked(home, project, scope, name)
-		if err == nil {
-			return UpdateTarget{Key: locked.key, ManagedBy: locked.managedBy, LockScope: locked.scope}, nil
+		if selector.Scope != "" && selector.Scope != scope {
+			continue
 		}
-		if !errors.Is(err, ErrNoUpstream) {
+		locked, err := findLocked(home, project, scope, name)
+		if errors.Is(err, ErrNoUpstream) {
+			continue
+		}
+		if err != nil {
+			// A broken lockfile does not block the update of a stored skill.
+			if hasStored && !lockfileOnly {
+				continue
+			}
 			return stored, err
 		}
+		if first == nil {
+			first = &locked
+		}
+		if independent == nil && !s.covers(home, project, locked) &&
+			slices.ContainsFunc(locked.installDirs(home, project), func(dir string) bool {
+				_, err := os.Lstat(dir)
+				return err == nil
+			}) {
+			independent = &locked
+		}
 	}
-	return stored, nil
+	target := func(locked *lockedSkill) UpdateTarget {
+		if owner, ok := s.storeOwner(home, project, *locked); ok {
+			return UpdateTarget{Key: owner, ManagedBy: ManagedByLazyskill}
+		}
+		return UpdateTarget{Key: locked.key, ManagedBy: locked.managedBy, LockScope: locked.scope}
+	}
+	switch {
+	case lockfileOnly:
+		if independent != nil {
+			return target(independent), nil
+		}
+		if first == nil {
+			return stored, fmt.Errorf("%w: %q is not tracked by a skills lockfile", ErrNoUpstream, name)
+		}
+		return target(first), nil
+	case hasStored && independent != nil:
+		return stored, fmt.Errorf("%w: %q is a stored skill and also a %s skills lockfile skill; choose --target store or --target skills",
+			ErrAmbiguousTarget, name, independent.scope)
+	case hasStored || first == nil:
+		return stored, nil
+	default:
+		return target(first), nil
+	}
 }
 
 // AllUpdateTargets lists the stored skills and then the Git skills of the
-// lockfiles that the store does not cover. It does not contact any remote.
+// lockfiles that the store does not own. It does not contact any remote.
 func (s *Store) AllUpdateTargets(home, project string) ([]UpdateTarget, error) {
 	keys, err := s.upstreamKeys()
 	if err != nil {
@@ -829,7 +979,7 @@ func (s *Store) AllUpdateTargets(home, project string) ([]UpdateTarget, error) {
 	}
 	snap := LoadLockSnapshot(home, project)
 	for _, locked := range lockedSkills(snap) {
-		if _, _, ok := locked.gitSource(); ok && !s.covers(home, project, locked, keys) {
+		if locked.updatable() && !s.covers(home, project, locked) {
 			targets = append(targets, UpdateTarget{Key: locked.key, ManagedBy: locked.managedBy, LockScope: locked.scope})
 		}
 	}

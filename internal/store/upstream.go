@@ -65,12 +65,17 @@ type Upstream struct {
 	// ComputedHash is the skills CLI content hash of the folder last taken from
 	// the source, without local edits.
 	ComputedHash string `json:"computed_hash,omitempty"`
+	// WellKnownDigest identifies the published version of a well-known skill,
+	// which has no commit.
+	WellKnownDigest string `json:"well_known_digest,omitempty"`
 }
 
 // InstallOptions narrows InstallFromSource. Set fields win over what the source
 // string names.
 type InstallOptions struct {
 	Ref, Name, Skill, Subpath string
+	// Skills names more skills to install, for InstallSkillsFromSource.
+	Skills []string
 }
 
 // InstalledSkillResult describes what InstallFromSource stored.
@@ -189,13 +194,19 @@ func (s *Store) CheckUpstreamContext(ctx context.Context, name string) (Upstream
 }
 
 // checkBatch shares what one check or update run learned about remotes: one
-// ls-remote per ref, one GitHub tree per repository and ref, and one clone per
-// repository. Its temporary files never touch the store or the lockfiles.
+// ls-remote per ref, one GitHub tree per repository and ref, one clone per
+// repository, and one index per well-known address. Its temporary files never touch the store or the lockfiles.
 type checkBatch struct {
 	github  *githubClient
 	dir     string
 	commits map[string]remoteAnswer
 	clones  map[string]*batchClone
+	indexes map[string]indexAnswer
+}
+
+type indexAnswer struct {
+	index wellKnownIndex
+	err   error
 }
 
 type remoteAnswer struct {
@@ -217,7 +228,7 @@ type remoteSkill struct {
 }
 
 func newCheckBatch() *checkBatch {
-	return &checkBatch{github: newGitHubClient(), commits: map[string]remoteAnswer{}, clones: map[string]*batchClone{}}
+	return &checkBatch{github: newGitHubClient(), commits: map[string]remoteAnswer{}, clones: map[string]*batchClone{}, indexes: map[string]indexAnswer{}}
 }
 
 func (b *checkBatch) close() {
@@ -306,6 +317,37 @@ func (b *checkBatch) remoteSkill(ctx context.Context, remote, ref, skillPath, sk
 	return remoteSkill{repo: clone.repo, work: clone.work, revision: revision, skill: skill}, nil
 }
 
+// wellKnownSkill returns the entry a well-known address lists under name.
+func (b *checkBatch) wellKnownSkill(ctx context.Context, address, name string) (wellKnownEntry, error) {
+	base, _, err := normalizeWellKnownURL(address)
+	if err != nil {
+		return wellKnownEntry{}, err
+	}
+	answer, ok := b.indexes[base]
+	if !ok {
+		answer.index, answer.err = fetchWellKnownIndex(ctx, base)
+		b.indexes[base] = answer
+	}
+	if answer.err != nil {
+		return wellKnownEntry{}, answer.err
+	}
+	return answer.index.entry(name)
+}
+
+// wellKnownDigest returns the digest of the published skill. A 0.1.0 index
+// announces none, so its files are downloaded to compute it.
+func (b *checkBatch) wellKnownDigest(ctx context.Context, address, name string) (string, error) {
+	entry, err := b.wellKnownSkill(ctx, address, name)
+	if err != nil || entry.digest != "" {
+		return entry.digest, err
+	}
+	tmp, err := b.tempDir("known-")
+	if err != nil {
+		return "", err
+	}
+	return entry.materialize(ctx, filepath.Join(tmp, "skill"))
+}
+
 // apiFolderHash returns the tree SHA the GitHub API reports for a skill folder.
 // It reports false when the API cannot tell, including when followLinks is set
 // and the folder holds links whose targets that SHA does not cover.
@@ -337,6 +379,18 @@ func (b *checkBatch) checkStored(ctx context.Context, s *Store, name string) (re
 	result.CurrentCommit, result.Ref, result.URL, result.Dirty = source.Commit, source.Ref, source.URL, status.Dirty
 	if status.Pinned {
 		result.State = CheckPinned
+		return result, nil
+	}
+	if source.SourceType == SourceWellKnown {
+		digest, err := b.wellKnownDigest(ctx, source.URL, cmp.Or(source.SkillName, name))
+		if err != nil {
+			return result, err
+		}
+		result.CurrentFolderHash, result.RemoteFolderHash = source.WellKnownDigest, digest
+		result.State = CheckUpdateAvailable
+		if digest == source.WellKnownDigest {
+			result.State = CheckUpToDate
+		}
 		return result, nil
 	}
 	remote, err := gitRemote(source.URL)
@@ -487,7 +541,7 @@ func (s *Store) CheckAllUpstreamsWithLocksContext(ctx context.Context, home, pro
 		if err := ctx.Err(); err != nil {
 			return results, err
 		}
-		if s.covers(home, project, locked, keys) {
+		if s.covers(home, project, locked) {
 			continue
 		}
 		result, err := batch.checkLocked(ctx, home, project, locked)
@@ -606,7 +660,7 @@ func (s *Store) UpdateFromUpstreamResult(name string) (result UpstreamUpdateResu
 			return err
 		}
 		result.Commit = updated.Commit
-		if updated.Commit == source.Commit {
+		if updated.Commit == source.Commit && updated.WellKnownDigest == source.WellKnownDigest {
 			result.Outcome = UpstreamUpToDate
 		} else {
 			result.Outcome = UpstreamUpdated
@@ -638,90 +692,102 @@ func gitRemote(raw string) (string, error) {
 // InstallFromSource installs one skill of any source ParseSource accepts. The
 // store is only written after the skill was found and staged.
 func (s *Store) InstallFromSource(rawSource string, opts InstallOptions) (InstalledSkillResult, error) {
-	var none InstalledSkillResult
-	parsed, err := ParseSource(rawSource)
-	if err != nil {
-		return none, err
+	results, err := s.InstallSkillsFromSource(context.Background(), rawSource, opts)
+	if len(results) == 0 {
+		return InstalledSkillResult{}, err
 	}
-	ref := cmp.Or(opts.Ref, parsed.Ref)
-	subpath := cmp.Or(opts.Subpath, parsed.Subpath)
-	filter := cmp.Or(opts.Skill, parsed.SkillFilter)
+	return results[0], err
+}
+
+// InstallSkillsFromSource installs the skills opts names, or the only one of the
+// source. Nothing is written unless all of them were staged and none exists.
+func (s *Store) InstallSkillsFromSource(ctx context.Context, rawSource string, opts InstallOptions) ([]InstalledSkillResult, error) {
+	if _, err := ParseSource(rawSource); err != nil {
+		return nil, err
+	}
 	if opts.Name != "" {
 		if err := validateName(opts.Name); err != nil {
-			return none, err
+			return nil, err
 		}
 	}
-	remote, err := gitRemote(parsed.URL)
+	src, err := openSource(ctx, rawSource, opts.Ref, opts.Subpath, false)
 	if err != nil {
-		return none, err
+		return nil, err
 	}
-	tmp, err := os.MkdirTemp("", "lazyskill-git-")
+	defer src.close()
+	filters := slices.Clone(opts.Skills)
+	if opts.Skill != "" {
+		filters = append(filters, opts.Skill)
+	}
+	selected, err := src.choose(filters)
 	if err != nil {
-		return none, err
+		return nil, err
 	}
-	defer os.RemoveAll(tmp)
-	work := checkoutDir(tmp, remote)
-	repo, err := cloneUpstream(remote, work)
-	if err != nil {
-		return none, err
-	}
-	revision, err := repo.resolveRef(ref)
-	if err != nil {
-		return none, err
-	}
-	if err := repo.checkoutRevision(revision); err != nil {
-		return none, err
-	}
-	skills, err := DiscoverRepoSkills(work, subpath)
-	if err != nil {
-		return none, err
-	}
-	selected, err := selectSkill(skills, filter)
-	if err != nil {
-		return none, err
-	}
-	key := opts.Name
-	if key == "" {
-		if selected.FolderPath == "" && filter == "" && subpath == "" {
-			// A root skill keeps the repository name, as InstallFromGit users do.
-			key = repositoryName(parsed.URL)
-		} else {
-			key = skillslock.SanitizeName(selected.Name)
-		}
-	}
-	if err := validateName(key); err != nil {
-		return none, err
+	if opts.Name != "" && len(selected) > 1 {
+		return nil, fmt.Errorf("%w: one name cannot hold %d skills", ErrInvalidSkillName, len(selected))
 	}
 
-	source := Upstream{
-		URL: remote, Ref: ref, Commit: revision, Pinned: repo.pinned(ref, revision),
-		Source: parsed.Source, SourceType: parsed.Type, SkillPath: selected.SkillPath, SkillName: selected.Name,
-	}
-	if source.FolderHash, err = repo.treeHash(revision, selected.FolderPath); err != nil {
-		return none, err
-	}
-	staged := filepath.Join(tmp, "skill")
-	if err := exportSkillFolder(work, selected.FolderPath, staged); err != nil {
-		return none, err
-	}
-	if source.ComputedHash, err = skillslock.ComputeSkillFolderHash(staged, ""); err != nil {
-		return none, err
-	}
-	if err := writeSource(staged, source); err != nil {
-		return none, err
-	}
-	err = s.lock(func() error {
-		if _, err := os.Lstat(filepath.Join(s.Path, key)); err == nil {
-			return fmt.Errorf("store path for %s already exists", key)
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return err
+	staged := make([]string, len(selected))
+	results := make([]InstalledSkillResult, len(selected))
+	for i, skill := range selected {
+		key := opts.Name
+		if key == "" {
+			if src.index == nil && skill.FolderPath == "" && len(filters) == 0 && src.parsed.SkillFilter == "" && src.subpath == "" {
+				// A root skill keeps the repository name, as InstallFromGit users do.
+				key = repositoryName(src.parsed.URL)
+			} else {
+				key = skillslock.SanitizeName(skill.Name)
+			}
 		}
-		return s.importSkill(key, staged, false, false)
-	})
-	if err != nil {
-		return none, err
+		if err := validateName(key); err != nil {
+			return nil, err
+		}
+		if slices.ContainsFunc(results[:i], func(other InstalledSkillResult) bool { return strings.EqualFold(other.Key, key) }) {
+			return nil, fmt.Errorf("two selected skills install as %s", key)
+		}
+		source := Upstream{
+			URL: src.remote, Ref: src.ref, Commit: src.revision,
+			Source: src.parsed.Source, SourceType: src.parsed.Type, SkillPath: skill.SkillPath, SkillName: skill.Name,
+		}
+		if src.index != nil {
+			source.URL = src.index.base
+		} else {
+			source.Pinned = src.repo.pinned(src.ref, src.revision)
+			if source.FolderHash, err = src.repo.treeHash(src.revision, skill.FolderPath); err != nil {
+				return nil, err
+			}
+		}
+		staged[i] = filepath.Join(src.tmp, fmt.Sprintf("skill-%d", i))
+		if source.WellKnownDigest, err = src.export(ctx, skill, staged[i]); err != nil {
+			return nil, err
+		}
+		if source.ComputedHash, err = skillslock.ComputeSkillFolderHash(staged[i], ""); err != nil {
+			return nil, err
+		}
+		if err := writeSource(staged[i], source); err != nil {
+			return nil, err
+		}
+		results[i] = InstalledSkillResult{Key: key, SkillName: skill.Name, Source: src.parsed.Source, SkillPath: skill.SkillPath, Commit: src.revision}
 	}
-	return InstalledSkillResult{Key: key, SkillName: selected.Name, Source: parsed.Source, SkillPath: selected.SkillPath, Commit: revision}, nil
+
+	installed := 0
+	err = s.lock(func() error {
+		for _, result := range results {
+			if _, err := os.Lstat(filepath.Join(s.Path, result.Key)); err == nil {
+				return fmt.Errorf("store path for %s already exists", result.Key)
+			} else if !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+		}
+		for i, result := range results {
+			if err := s.importSkill(result.Key, staged[i], false, false); err != nil {
+				return err
+			}
+			installed++
+		}
+		return nil
+	})
+	return results[:installed], err
 }
 
 func repositoryName(remote string) string {
@@ -864,7 +930,60 @@ func (s *Store) installMerged(tmp, work, name string, source Upstream) error {
 	return s.importSkill(name, work, false, err == nil)
 }
 
+// syncWellKnown replaces a stored well-known skill with its published version.
+// Without the previous version there is nothing to merge local changes with.
+func (s *Store) syncWellKnown(name string, source Upstream) error {
+	batch := newCheckBatch()
+	defer batch.close()
+	ctx := context.Background()
+	entry, err := batch.wellKnownSkill(ctx, source.URL, cmp.Or(source.SkillName, name))
+	if err != nil {
+		return err
+	}
+	if entry.digest != "" && entry.digest == source.WellKnownDigest {
+		return nil
+	}
+	tmp, err := batch.tempDir("sync-")
+	if err != nil {
+		return err
+	}
+	incoming := filepath.Join(tmp, "incoming")
+	digest, err := entry.materialize(ctx, incoming)
+	if err != nil || digest == source.WellKnownDigest {
+		return err
+	}
+	current := filepath.Join(tmp, "current")
+	if err := os.Mkdir(current, 0700); err != nil {
+		return err
+	}
+	if err := copyTree(filepath.Join(s.Path, name), current); err != nil {
+		return err
+	}
+	if err := os.Remove(filepath.Join(current, sourceManifest)); err != nil {
+		return err
+	}
+	local, err := skillslock.ComputeSkillFolderHash(current, "")
+	if err != nil {
+		return err
+	}
+	computed, err := skillslock.ComputeSkillFolderHash(incoming, "")
+	if err != nil {
+		return err
+	}
+	if local != source.ComputedHash && local != computed {
+		return fmt.Errorf("%w: the skill was changed locally and a well-known source has no previous version to merge with; stored skill was not changed", ErrUpstreamConflict)
+	}
+	source.ComputedHash, source.WellKnownDigest = computed, digest
+	if err := writeSource(incoming, source); err != nil {
+		return err
+	}
+	return s.importSkill(name, incoming, false, true)
+}
+
 func (s *Store) syncUpstream(name string, source Upstream) error {
+	if source.SourceType == SourceWellKnown {
+		return s.syncWellKnown(name, source)
+	}
 	remote, err := gitRemote(source.URL)
 	if err != nil {
 		return err

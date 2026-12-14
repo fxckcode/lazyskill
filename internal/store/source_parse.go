@@ -17,6 +17,8 @@ const (
 	SourceGitLab = "gitlab"
 	SourceGit    = "git"
 	SourceLocal  = "local"
+	// SourceWellKnown is a web address publishing a well-known skills index.
+	SourceWellKnown = "well-known"
 )
 
 // ParsedSource is a skill source in any of the formats the skills CLI accepts.
@@ -89,7 +91,21 @@ func ParseSource(raw string) (ParsedSource, error) {
 	return parsed, nil
 }
 
+// webSource describes an address that may publish a well-known skills index.
+func webSource(raw string, location *url.URL) (ParsedSource, error) {
+	_, skill, err := normalizeWellKnownURL(raw)
+	if err != nil {
+		return ParsedSource{}, err
+	}
+	host := strings.TrimPrefix(strings.ToLower(location.Hostname()), "www.")
+	return ParsedSource{Type: SourceWellKnown, Source: host, URL: raw, SkillFilter: skill}, nil
+}
+
 func parseURLSource(raw string) (ParsedSource, error) {
+	// Git never clones plain HTTP, which only serves an index of this machine.
+	if location, err := url.Parse(raw); err == nil && location.Scheme == "http" && loopbackHost(location.Hostname()) {
+		return webSource(raw, location)
+	}
 	if _, err := gitRemote(raw); err != nil {
 		return ParsedSource{}, err
 	}
@@ -112,6 +128,13 @@ func parseURLSource(raw string) (ParsedSource, error) {
 		return githubURL(raw, segments)
 	case "gitlab.com":
 		return gitlabURL(raw, segments)
+	case "raw.githubusercontent.com":
+	default:
+		// A .git suffix names a repository; any other address is tried as a
+		// well-known index first.
+		if !strings.HasSuffix(strings.ToLower(strings.TrimRight(location.Path, "/")), ".git") {
+			return webSource(raw, location)
+		}
 	}
 	return ParsedSource{Type: SourceGit, Source: repositoryPath(location.Path), URL: raw}, nil
 }

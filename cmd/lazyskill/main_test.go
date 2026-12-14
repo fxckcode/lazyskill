@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1045,5 +1047,165 @@ func TestUpdateLockfileSkillCLI(t *testing.T) {
 	}
 	if out, err := cli("update", "--upstream", "--all"); err != nil || out != "alpha: up_to_date [skills:project]\n" {
 		t.Fatalf("update all: %q %v", out, err)
+	}
+}
+
+func TestSearchAndFindCLI(t *testing.T) {
+	home, project, storage := t.TempDir(), t.TempDir(), filepath.Join(t.TempDir(), "s")
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("XDG_STATE_HOME", "")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("q") == "nothing" {
+			_, _ = w.Write([]byte(`{"skills":[]}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"skills":[{"id":"own/repo/alpha","name":"alpha\u001b[31m","source":"own/repo","installs":7}]}`))
+	}))
+	defer server.Close()
+	t.Setenv("SKILLS_API_URL", server.URL)
+	cli := func(args ...string) (string, error) {
+		var out bytes.Buffer
+		err := run(append([]string{"--dir", project, "--store", storage}, args...), &out, io.Discard)
+		return out.String(), err
+	}
+	for _, command := range []string{"search", "find"} {
+		out, err := cli(command, "react", "testing")
+		if err != nil || !strings.Contains(out, "alpha  own/repo  7") || strings.Contains(out, "\x1b") {
+			t.Fatalf("%s: %q %v", command, out, err)
+		}
+		out, err = cli(command, "react", "--owner", "Own", "--json")
+		var result store.SearchResult
+		if err != nil || json.Unmarshal([]byte(out), &result) != nil || result.Query != "react" || result.Owner != "own" ||
+			len(result.Skills) != 1 || result.Skills[0].Name != "alpha" || result.ExactCount != 1 {
+			t.Fatalf("%s json: %q %v", command, out, err)
+		}
+		if out, err := cli(command, "nothing"); err != nil || !strings.Contains(out, "No skills found") {
+			t.Fatalf("%s empty: %q %v", command, out, err)
+		}
+		if out, err := cli(command, "--help"); err != nil {
+			t.Fatalf("%s help: %q %v", command, out, err)
+		}
+	}
+	for _, args := range [][]string{
+		{"search"}, {"find"}, {"search", "  "}, {"search", "x", "--bad"}, {"search", "x", "--owner", "a b"}, {"search", "x", "--owner="},
+		{"search", "x", "--target", "bad"}, {"search", "x", "--target", "skills"}, {"search", "x", "--force"},
+		{"search", "x", "--skill", "a"}, {"list", "--owner", "own"},
+	} {
+		var usage usageError
+		if _, err := cli(args...); !errors.As(err, &usage) {
+			t.Errorf("%q = %v, want a usage error", args, err)
+		}
+	}
+	// Searching only reads.
+	for _, dir := range []string{home, project} {
+		if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+			t.Errorf("%s changed: %v %v", dir, entries, err)
+		}
+	}
+	if _, err := os.Stat(storage); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("search created the store: %v", err)
+	}
+}
+
+func TestInstallTargetsCLI(t *testing.T) {
+	root := t.TempDir()
+	home, project, storage := filepath.Join(root, "h"), filepath.Join(root, "p"), filepath.Join(root, "s")
+	for _, dir := range []string{home, project} {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("XDG_STATE_HOME", "")
+	repo := gitFixture(t, map[string]string{
+		"skills/alpha/SKILL.md": "---\nname: alpha\n---\n",
+		"skills/beta/SKILL.md":  "---\nname: beta\n---\n",
+	})
+	cli := func(args ...string) (string, error) {
+		var out bytes.Buffer
+		err := run(append([]string{"--dir", project, "--store", storage}, args...), &out, io.Discard)
+		return out.String(), err
+	}
+	for _, args := range [][]string{
+		{"install", repo, "--target", "bad"},
+		{"install", repo, "--scope", "project"},
+		{"install", repo, "--agent", "claude"},
+		{"install", repo, "--force"},
+		{"install", repo, "--skill", ""},
+		{"install", repo, "--target", "skills", "--name", "x"},
+		{"install", repo, "--target", "skills", "--agent", "bad"},
+		{"install", repo, "--target", "skills", "--scope", "bad"},
+		{"list", "--target", "skills"},
+		{"update", "alpha", "--target", "store"},
+		{"update", "--check", "--all", "--target", "store"},
+		{"update", "alpha", "--check", "--scope", "bad"},
+		{"update", "alpha", "--check", "--scope", "project", "--target", "store"},
+	} {
+		var usage usageError
+		if _, err := cli(args...); !errors.As(err, &usage) {
+			t.Errorf("%q = %v, want a usage error", args, err)
+		}
+	}
+
+	out, err := cli("install", repo, "--target", "skills", "--scope", "project", "--agent", "claude", "--skill", "alpha,beta")
+	if err != nil || !strings.Contains(out, "Installed alpha [skills:project]") || !strings.Contains(out, "Installed beta [skills:project]") || !strings.Contains(out, "claude: ") {
+		t.Fatalf("skills install: %q %v", out, err)
+	}
+	installed := filepath.Join(project, ".agents", "skills", "alpha", "SKILL.md")
+	if _, err := os.Stat(installed); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(storage); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("--target skills created the store: %v", err)
+	}
+	if err := os.WriteFile(installed, []byte("mine\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cli("install", repo, "--target=skills", "--scope=project", "--agent=claude", "--skill=alpha"); !errors.Is(err, store.ErrSkillExists) {
+		t.Fatalf("modified = %v", err)
+	}
+	out, err = cli("install", repo, "--target", "skills", "--scope", "project", "--agent", "claude", "--skill", "alpha", "--force", "--json")
+	var results []store.SkillsInstallResult
+	if err != nil || json.Unmarshal([]byte(out), &results) != nil || len(results) != 1 || results[0].Name != "alpha" ||
+		len(results[0].Agents) != 1 || results[0].Agents[0].Agent != "claude" {
+		t.Fatalf("forced: %q %v", out, err)
+	}
+	if data, err := os.ReadFile(installed); err != nil || !strings.Contains(string(data), "name: alpha") {
+		t.Fatalf("not replaced: %q %v", data, err)
+	}
+	if out, err := cli("install", repo, "--target", "skills", "--skill", "beta", "--agent", "agents"); err != nil || !strings.Contains(out, "agents: shared") {
+		t.Fatalf("global install: %q %v", out, err)
+	}
+	if lock, err := skillslock.ReadGlobalLock(home); err != nil || lock.Skills["beta"].Source != repo {
+		t.Fatalf("global lock = %+v, %v", lock, err)
+	}
+
+	out, err = cli("install", repo, "--target", "store", "--skill", "alpha", "--skill", "beta")
+	if err != nil || out != "install alpha, beta: ok\n" {
+		t.Fatalf("store install: %q %v", out, err)
+	}
+
+	// The stored alpha and the project alpha are now independent skills.
+	var usage usageError
+	for _, args := range [][]string{{"update", "alpha", "--check"}, {"update", "alpha", "--upstream"}} {
+		if _, err := cli(args...); !errors.As(err, &usage) || !strings.Contains(err.Error(), "ambiguous skill name") {
+			t.Fatalf("%q = %v, want an ambiguity", args, err)
+		}
+	}
+	for args, want := range map[string]string{
+		"--target store":  "alpha: up_to_date\n",
+		"--target skills": "alpha: no_source [skills:project]\n",
+		"--scope global":  "",
+	} {
+		out, err := cli(append([]string{"update", "alpha", "--check"}, strings.Fields(args)...)...)
+		if want == "" {
+			if !errors.Is(err, store.ErrNoUpstream) {
+				t.Fatalf("%s: %q %v", args, out, err)
+			}
+		} else if err != nil || out != want {
+			t.Fatalf("%s: %q %v", args, out, err)
+		}
 	}
 }

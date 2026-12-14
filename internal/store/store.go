@@ -139,8 +139,8 @@ func (s *Store) ImportSkill(name, sourcePath string, replaceWithSymlink bool, bo
 }
 
 // ImportSkillWithProvenance imports like ImportSkill and, when a skills CLI
-// lockfile tracks the folder from a Git source, records that source so the skill
-// can be updated. The lockfiles are only read.
+// lockfile tracks the folder from a Git or well-known source, records that
+// source so the skill can be updated. The lockfiles are only read.
 func (s *Store) ImportSkillWithProvenance(name, sourcePath string, replaceWithSymlink bool, home, project string, boundary ...string) error {
 	return s.lock(func() error {
 		// Looked up before the import may replace the source with a link.

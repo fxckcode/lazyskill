@@ -42,21 +42,23 @@ func LoadLockSnapshot(home, project string) LockSnapshot {
 // SkillProvenance tells who manages a skill and where it came from. The source
 // fields come from the lockfile of LockScope.
 type SkillProvenance struct {
-	ManagedBy    string                    `json:"managed_by"`
-	LockScope    string                    `json:"lock_scope,omitempty"`
-	Source       string                    `json:"source,omitempty"`
-	SourceType   string                    `json:"source_type,omitempty"`
-	SourceURL    string                    `json:"source_url,omitempty"`
-	Ref          string                    `json:"ref,omitempty"`
-	Commit       string                    `json:"commit,omitempty"`
-	SkillPath    string                    `json:"skill_path,omitempty"`
-	SkillName    string                    `json:"skill_name,omitempty"`
-	Version      string                    `json:"version,omitempty"`
-	FolderHash   string                    `json:"folder_hash,omitempty"`
-	ComputedHash string                    `json:"computed_hash,omitempty"`
-	LockState    skillslock.SkillLockState `json:"lock_state,omitempty"`
-	InstallMode  string                    `json:"install_mode,omitempty"`
-	LockWarning  string                    `json:"lock_warning,omitempty"`
+	ManagedBy       string                    `json:"managed_by"`
+	LockScope       string                    `json:"lock_scope,omitempty"`
+	Source          string                    `json:"source,omitempty"`
+	SourceType      string                    `json:"source_type,omitempty"`
+	SourceURL       string                    `json:"source_url,omitempty"`
+	Ref             string                    `json:"ref,omitempty"`
+	Commit          string                    `json:"commit,omitempty"`
+	SkillPath       string                    `json:"skill_path,omitempty"`
+	SkillName       string                    `json:"skill_name,omitempty"`
+	Version         string                    `json:"version,omitempty"`
+	FolderHash      string                    `json:"folder_hash,omitempty"`
+	ComputedHash    string                    `json:"computed_hash,omitempty"`
+	SourceBaseURL   string                    `json:"source_base_url,omitempty"`
+	WellKnownDigest string                    `json:"well_known_digest,omitempty"`
+	LockState       skillslock.SkillLockState `json:"lock_state,omitempty"`
+	InstallMode     string                    `json:"install_mode,omitempty"`
+	LockWarning     string                    `json:"lock_warning,omitempty"`
 }
 
 // ProvenanceFor describes a scanned skill. It reads installed files to resolve
@@ -73,6 +75,7 @@ func (snap LockSnapshot) ProvenanceFor(home, project string, skill agents.Skill)
 		result.Ref, result.Commit = entry.Ref, entry.Commit
 		result.SkillPath, result.SkillName = entry.SkillPath, entry.SkillName
 		result.ComputedHash, result.InstallMode = entry.ComputedHash, entry.InstallMode
+		result.WellKnownDigest = entry.WellKnownDigest
 		result.LockState = skillslock.GetLockedSkillState(project, key, entry, dir)
 		if result.Version == "" {
 			result.Version = entry.Version
@@ -84,6 +87,7 @@ func (snap LockSnapshot) ProvenanceFor(home, project string, skill agents.Skill)
 		result.Ref, result.Commit = entry.Ref, entry.Commit
 		result.SkillPath, result.SkillName = entry.SkillPath, entry.SkillName
 		result.FolderHash, result.InstallMode = entry.SkillFolderHash, entry.InstallMode
+		result.SourceBaseURL, result.WellKnownDigest = entry.SourceBaseURL, entry.WellKnownDigest
 	}
 	if skill.InStore {
 		result.ManagedBy = ManagedByLazyskill
@@ -206,8 +210,8 @@ func resolvesTo(path string, want os.FileInfo) bool {
 	return err == nil && os.SameFile(info, want)
 }
 
-// lockedUpstream returns the Git source a skills lockfile records for the skill
-// folder at sourcePath.
+// lockedUpstream returns the Git or well-known source a skills lockfile records
+// for the skill folder at sourcePath.
 func lockedUpstream(home, project, sourcePath string) (Upstream, bool) {
 	folder, err := filepath.Abs(sourcePath)
 	if err != nil {
@@ -243,6 +247,24 @@ func lockedUpstream(home, project, sourcePath string) (Upstream, bool) {
 	entry := LoadLockSnapshot(home, project).ProvenanceFor(home, project, skill)
 	if entry.LockScope == "" {
 		return Upstream{}, false
+	}
+	if entry.SourceType == SourceWellKnown {
+		baseURL := entry.SourceBaseURL
+		if entry.LockScope == agents.Project {
+			baseURL = entry.SourceURL
+		}
+		if baseURL == "" || entry.WellKnownDigest == "" {
+			return Upstream{}, false
+		}
+		base, _, err := normalizeWellKnownURL(baseURL)
+		if err != nil {
+			return Upstream{}, false
+		}
+		return Upstream{
+			URL: base, Source: entry.Source, SourceType: SourceWellKnown,
+			SkillName:    cmp.Or(entry.SkillName, skill.Name),
+			ComputedHash: entry.ComputedHash, WellKnownDigest: entry.WellKnownDigest,
+		}, true
 	}
 	remote, ok := lockedRemote(entry.SourceType, entry.Source, entry.SourceURL)
 	if !ok {

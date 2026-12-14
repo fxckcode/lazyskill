@@ -577,6 +577,15 @@ func TestCheckAllWithLocksIsReadOnly(t *testing.T) {
 	s := New(filepath.Join(t.TempDir(), "s"))
 	// A plain folder in the store: nothing may initialize Git there.
 	writeTree(t, s.Path, map[string]string{"stored/SKILL.md": "stored\n"})
+	// Only a canonical directory that resolves into the store makes a stored
+	// skill cover the lockfile entry of its name.
+	canonical := filepath.Join(l.home, ".agents", "skills", "stored")
+	if err := os.MkdirAll(filepath.Dir(canonical), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(s.Path, "stored"), canonical); err != nil {
+		t.Skipf("symlinks are unavailable: %v", err)
+	}
 	projectLock, err := os.ReadFile(skillslock.LocalLockPath(l.project))
 	if err != nil {
 		t.Fatal(err)
