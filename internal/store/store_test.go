@@ -168,6 +168,50 @@ func TestImportShareUpdateDiffAndRestore(t *testing.T) {
 	assertContent(t, filepath.Join(stored, "SKILL.md"), "version one\n")
 }
 
+func TestRestoreRejectsUnsavedChanges(t *testing.T) {
+	root := t.TempDir()
+	s := New(filepath.Join(root, "store"))
+	source := filepath.Join(root, "source.md")
+	writeFile(t, source, "first version")
+	if err := s.ImportSkill("guide", source, false); err != nil {
+		t.Fatal(err)
+	}
+	first := gitRun(t, s, "rev-parse", "HEAD")
+	skill := filepath.Join(s.Path, "guide")
+	skillFile := filepath.Join(skill, "SKILL.md")
+	writeFile(t, skillFile, "second version")
+	if err := s.UpdateSkill("guide", "Second version"); err != nil {
+		t.Fatal(err)
+	}
+	head := gitRun(t, s, "rev-parse", "HEAD")
+	ignore := filepath.Join(s.Path, ".git", "info", "exclude")
+	writeFile(t, ignore, "ignored.txt\n")
+	gitRun(t, s, "config", "status.showUntrackedFiles", "no")
+	for _, tc := range []struct {
+		name, path string
+	}{
+		{"tracked", skillFile},
+		{"untracked", filepath.Join(skill, "unsaved.txt")},
+		{"ignored", filepath.Join(skill, "ignored.txt")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			writeFile(t, tc.path, "unsaved data")
+			if err := s.CheckoutVersion("guide", first); err == nil || !strings.Contains(err.Error(), "save a snapshot with u") {
+				t.Fatalf("expected actionable restore error, got %v", err)
+			}
+			assertContent(t, tc.path, "unsaved data")
+			if got := gitRun(t, s, "rev-parse", "HEAD"); got != head {
+				t.Fatalf("restore changed HEAD to %s", got)
+			}
+			if tc.path == skillFile {
+				writeFile(t, skillFile, "second version")
+			} else if err := os.Remove(tc.path); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func TestImportMarkdownAndReplaceStoredSnapshot(t *testing.T) {
 	root := t.TempDir()
 	s := New(filepath.Join(root, "store"))

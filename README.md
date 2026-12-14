@@ -32,8 +32,8 @@ lazyskill version
 The default store is `~/.local/share/lazyskill/store`. To start, select a skill
 and press `i` to import it. Then open Agents, select an agent, pick global or
 project scope with `g`, and press Space to share. Edit the stored skill or any
-linked copy and press `u` to save a version. Save changes before restoring an
-older version.
+linked copy and press `u` to save a version. Restore is blocked while the skill
+has unsaved changes.
 
 ## Supported agents
 

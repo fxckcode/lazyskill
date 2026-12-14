@@ -445,6 +445,13 @@ func (s *Store) CheckoutVersion(skillName, hash string) error {
 	if err != nil {
 		return err
 	}
+	status, err := s.git("status", "--porcelain", "--untracked-files=all", "--ignored=matching", "--", skillName)
+	if err != nil {
+		return err
+	}
+	if status != "" {
+		return fmt.Errorf("skill %s has unsaved changes; save a snapshot with u before restoring", skillName)
+	}
 	if _, err := s.git("restore", "--source="+revision, "--staged", "--worktree", "--", skillName); err != nil {
 		return err
 	}
