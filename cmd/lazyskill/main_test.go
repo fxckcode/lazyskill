@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/fxckcode/lazyskill/internal/skillslock"
 	"github.com/fxckcode/lazyskill/internal/store"
 )
 
@@ -930,5 +931,119 @@ func TestImportRecordsSkillsLockSource(t *testing.T) {
 	}
 	if data, err := os.ReadFile(filepath.Join(project, "skills-lock.json")); err != nil || string(data) != lock {
 		t.Fatalf("lockfile changed: %q %v", data, err)
+	}
+}
+
+func TestUpdateForceRequiresUpstream(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("XDG_STATE_HOME", "")
+	base := []string{"--dir", t.TempDir(), "--store", filepath.Join(t.TempDir(), "s")}
+	for _, args := range [][]string{
+		{"update", "demo", "--force"},
+		{"update", "demo", "--check", "--force"},
+		{"update", "--check", "--all", "--force"},
+		{"update", "demo", "--check", "--upstream", "--force"},
+		{"list", "--force"},
+	} {
+		var usage usageError
+		if err := run(append(append([]string{}, base...), args...), io.Discard, io.Discard); !errors.As(err, &usage) {
+			t.Errorf("%v = %v, want a usage error", args, err)
+		}
+	}
+	var usage usageError
+	err := run(append(base, "update", "demo", "--upstream", "--force"), io.Discard, io.Discard)
+	if !errors.Is(err, store.ErrNoUpstream) || errors.As(err, &usage) {
+		t.Fatalf("update --upstream --force = %v", err)
+	}
+	if !strings.Contains(commandUsage["update"], "--upstream [--force]") {
+		t.Fatalf("usage = %q", commandUsage["update"])
+	}
+}
+
+func TestUpdateLockfileSkillCLI(t *testing.T) {
+	if testing.Short() {
+		t.Skip("uses local Git repositories")
+	}
+	home, project, storage := t.TempDir(), t.TempDir(), filepath.Join(t.TempDir(), "s")
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("XDG_STATE_HOME", "")
+	repo := gitFixture(t, map[string]string{"skills/alpha/SKILL.md": "---\nname: alpha\n---\nbase\n"})
+	installed := filepath.Join(project, ".agents", "skills", "alpha")
+	if err := os.MkdirAll(installed, 0700); err != nil {
+		t.Fatal(err)
+	}
+	manifest := filepath.Join(installed, "SKILL.md")
+	if err := os.WriteFile(manifest, []byte("---\nname: alpha\n---\nbase\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	hash, err := skillslock.ComputeSkillFolderHash(installed, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := skillslock.UpsertLocalLockEntries(project, map[string]skillslock.LocalLockEntry{"alpha": {
+		Source: "own/repo", SourceType: store.SourceGit, SourceURL: repo, SkillPath: "skills/alpha/SKILL.md", ComputedHash: hash,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	lockPath := skillslock.LocalLockPath(project)
+	original, err := os.ReadFile(lockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remote := filepath.Join(repo, "skills", "alpha", "SKILL.md")
+	if err := os.WriteFile(remote, []byte("---\nname: alpha\n---\nremote\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if output, err := exec.Command("git", "-C", repo, "commit", "-am", "remote").CombinedOutput(); err != nil {
+		t.Fatalf("commit: %s: %v", output, err)
+	}
+	cli := func(args ...string) (string, error) {
+		var out bytes.Buffer
+		err := run(append([]string{"--dir", project, "--store", storage}, args...), &out, io.Discard)
+		return out.String(), err
+	}
+
+	if out, err := cli("update", "alpha", "--check"); err != nil || out != "alpha: update_available [skills:project]\n" {
+		t.Fatalf("check one: %q %v", out, err)
+	}
+	if err := os.WriteFile(manifest, []byte("---\nname: alpha\n---\nmine\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := cli("update", "--check", "--all"); err != nil || out != "alpha: update_available [skills:project] [dirty]\n" {
+		t.Fatalf("check all: %q %v", out, err)
+	}
+	out, err := cli("update", "--check", "--all", "--json")
+	var checks []store.UpstreamCheckResult
+	if err != nil || json.Unmarshal([]byte(out), &checks) != nil || len(checks) != 1 || checks[0].ManagedBy != store.ManagedBySkillsProject ||
+		checks[0].LockScope != "project" || checks[0].LockState != skillslock.StateModified {
+		t.Fatalf("check json: %q %v", out, err)
+	}
+	if data, err := os.ReadFile(lockPath); err != nil || !bytes.Equal(data, original) {
+		t.Fatalf("check changed the lockfile: %v", err)
+	}
+	if _, err := os.Stat(storage); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("check created the store: %v", err)
+	}
+
+	for _, args := range [][]string{{"update", "alpha", "--upstream"}, {"update", "--upstream", "--all"}} {
+		out, err := cli(args...)
+		if !errors.Is(err, store.ErrSkillDirty) || (args[2] == "--all" && out != "alpha: dirty [skills:project]\n") {
+			t.Fatalf("%v: %q %v", args, out, err)
+		}
+		if data, err := os.ReadFile(manifest); err != nil || !strings.HasSuffix(string(data), "mine\n") {
+			t.Fatalf("%v overwrote local edits: %q %v", args, data, err)
+		}
+	}
+	if out, err := cli("update", "alpha", "--upstream", "--force"); err != nil || !strings.HasPrefix(out, "Updated alpha from source (") {
+		t.Fatalf("forced: %q %v", out, err)
+	}
+	if data, err := os.ReadFile(manifest); err != nil || !strings.HasSuffix(string(data), "remote\n") {
+		t.Fatalf("not updated: %q %v", data, err)
+	}
+	if out, err := cli("update", "--upstream", "--all"); err != nil || out != "alpha: up_to_date [skills:project]\n" {
+		t.Fatalf("update all: %q %v", out, err)
 	}
 }

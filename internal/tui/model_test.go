@@ -1357,3 +1357,251 @@ func TestImportInheritsSkillsLockSource(t *testing.T) {
 		t.Fatalf("lockfile changed: %v", err)
 	}
 }
+
+func gitSkillRepo(t *testing.T, path, content string) (repo string, commit func(content string)) {
+	t.Helper()
+	repo = filepath.Join(t.TempDir(), "repo")
+	git := func(args ...string) {
+		t.Helper()
+		if out, err := exec.Command("git", append([]string{"-C", repo}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %s: %v", args, out, err)
+		}
+	}
+	file := filepath.Join(repo, filepath.FromSlash(path))
+	writeSkill(t, file, content)
+	git("init")
+	git("config", "user.name", "test")
+	git("config", "user.email", "test@local")
+	git("add", "-A")
+	git("commit", "-m", "base")
+	return repo, func(content string) {
+		writeSkill(t, file, content)
+		git("add", "-A")
+		git("commit", "-m", "change")
+	}
+}
+
+type lockedFixture struct {
+	home, project, dir, link string
+	storage                  *store.Store
+	repo, lock               string
+	upstream                 func(string)
+}
+
+const lockedBase = "---\nname: alpha\n---\nbase\n"
+
+// newLockedFixture lays out a project skill as the skills CLI does: files in
+// .agents/skills and a link from the Claude directory.
+func newLockedFixture(t *testing.T) lockedFixture {
+	t.Helper()
+	home, project, storage := newTestPaths(t)
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("XDG_STATE_HOME", "")
+	f := lockedFixture{home: home, project: project, storage: storage, dir: filepath.Join(project, ".agents", "skills", "alpha")}
+	f.repo, f.upstream = gitSkillRepo(t, "skills/alpha/SKILL.md", lockedBase)
+	writeSkill(t, filepath.Join(f.dir, "SKILL.md"), lockedBase)
+	f.link = filepath.Join(project, ".claude", "skills", "alpha")
+	if err := os.MkdirAll(filepath.Dir(f.link), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(f.dir, f.link); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	hash, err := skillslock.ComputeSkillFolderHash(f.dir, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := skillslock.UpsertLocalLockEntries(project, map[string]skillslock.LocalLockEntry{"alpha": {
+		Source: "own/repo", SourceType: "git", SourceURL: f.repo, SkillPath: "skills/alpha/SKILL.md", ComputedHash: hash,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	f.lock = readFile(t, skillslock.LocalLockPath(project))
+	return f
+}
+
+func readFile(t *testing.T, path string) string {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
+
+func selectSkillNamed(t *testing.T, m *Model, name string) {
+	t.Helper()
+	for i, index := range m.matches {
+		if m.skills[index].Name == name {
+			m.cursor[skillsPane] = i
+			m.loadVersions()
+			return
+		}
+	}
+	t.Fatalf("skill %q not listed", name)
+}
+
+func optionLabels(m *Model) []string {
+	var labels []string
+	if m.dialog != nil {
+		for _, option := range m.dialog.options {
+			labels = append(labels, option.label)
+		}
+	}
+	return labels
+}
+
+func TestBulkUpdateCoversStoreAndLockfileSkills(t *testing.T) {
+	f := newLockedFixture(t)
+	one, commitOne := gitSkillRepo(t, "SKILL.md", "one base\n")
+	two, commitTwo := gitSkillRepo(t, "SKILL.md", "two base\n")
+	for key, repo := range map[string]string{"one": one, "two": two} {
+		if err := f.storage.InstallFromGit(repo, "", key); err != nil {
+			t.Fatal(err)
+		}
+	}
+	commitOne("one remote\n")
+	f.upstream("---\nname: alpha\n---\nremote\n")
+
+	m := testModel(f.home, f.project, f.storage)
+	m.Update(tea.WindowSizeMsg{Width: 110, Height: 30})
+	if len(m.updates) != 0 {
+		t.Fatal("startup checked sources")
+	}
+	deliver(m, m.scan(true)())
+	if len(m.updates) != 0 {
+		t.Fatal("a periodic scan checked sources")
+	}
+	press(m, "C")
+	labels := optionLabels(m)
+	if len(labels) == 0 || labels[0] != "Update available skills (2)" || !strings.Contains(m.dialog.detail, "alpha [skills:project]: update_available") {
+		t.Fatalf("check dialog: %+v", m.dialog)
+	}
+	if got := readFile(t, skillslock.LocalLockPath(f.project)); got != f.lock {
+		t.Fatal("check changed the lockfile")
+	}
+	for _, row := range m.skillRows(80, 20) {
+		for name, want := range map[string]bool{"alpha": true, "one": true, "two": false} {
+			if strings.Contains(row, name+" [") && strings.Contains(row, "↑") != want {
+				t.Errorf("badge of %s: %q", name, row)
+			}
+		}
+	}
+	// Changed after the check, so it was not confirmed.
+	commitTwo("two remote\n")
+	press(m, "1")
+	if m.dialog == nil || m.dialog.title != "Update results" || !strings.Contains(m.dialog.detail, "alpha [skills:project]: updated") || strings.Contains(m.dialog.detail, "two") {
+		t.Fatalf("results: %+v", m.dialog)
+	}
+	for path, want := range map[string]string{
+		filepath.Join(f.storage.Path, "one", "SKILL.md"): "one remote\n",
+		filepath.Join(f.storage.Path, "two", "SKILL.md"): "two base\n",
+		filepath.Join(f.link, "SKILL.md"):                "---\nname: alpha\n---\nremote\n",
+	} {
+		if got := readFile(t, path); got != want {
+			t.Errorf("%s = %q, want %q", path, got, want)
+		}
+	}
+	for key, update := range m.updates {
+		if update.State == store.CheckUpdateAvailable {
+			t.Errorf("%q is still marked available", key)
+		}
+	}
+}
+
+func TestLockedSkillUpdateOffersAdoptOrOverwrite(t *testing.T) {
+	const edited, remote = "---\nname: alpha\n---\nmine\n", "---\nname: alpha\n---\nremote\n"
+	options := []string{"Adopt into lazyskill store (keep local edits)", "Overwrite from source (discard local changes)", "Cancel"}
+	setup := func(t *testing.T) (lockedFixture, *Model) {
+		f := newLockedFixture(t)
+		f.upstream(remote)
+		writeSkill(t, filepath.Join(f.dir, "SKILL.md"), edited)
+		m := testModel(f.home, f.project, f.storage)
+		m.Update(tea.WindowSizeMsg{Width: 110, Height: 30})
+		press(m, "U")
+		if !slices.Equal(optionLabels(m), options) || !strings.Contains(m.dialog.detail, "skills-lock.json") {
+			t.Fatalf("dialog = %+v (status %q)", m.dialog, m.status)
+		}
+		return f, m
+	}
+	t.Run("cancel", func(t *testing.T) {
+		f, m := setup(t)
+		press(m, "3")
+		if m.dialog != nil || readFile(t, filepath.Join(f.dir, "SKILL.md")) != edited {
+			t.Fatal("cancel changed the skill")
+		}
+	})
+	t.Run("adopt", func(t *testing.T) {
+		f, m := setup(t)
+		press(m, "1")
+		source, err := f.storage.Upstream("alpha")
+		if err != nil || source.URL != f.repo || source.SkillPath != "skills/alpha/SKILL.md" {
+			t.Fatalf("source = %+v, %v (status %q)", source, err, m.status)
+		}
+		if got := readFile(t, filepath.Join(f.storage.Path, "alpha", "SKILL.md")); got != edited {
+			t.Fatalf("stored = %q", got)
+		}
+		if got := readFile(t, filepath.Join(f.link, "SKILL.md")); got != edited {
+			t.Fatalf("agent link = %q", got)
+		}
+		if skill := m.selectedSkill(); skill == nil || !skill.InStore || readFile(t, skillslock.LocalLockPath(f.project)) != f.lock {
+			t.Fatalf("skill = %+v", skill)
+		}
+	})
+	t.Run("overwrite", func(t *testing.T) {
+		f, m := setup(t)
+		press(m, "2")
+		if !strings.Contains(m.status, "Updated alpha from source") || m.failed {
+			t.Fatalf("status = %q", m.status)
+		}
+		if got := readFile(t, filepath.Join(f.link, "SKILL.md")); got != remote {
+			t.Fatalf("installed = %q", got)
+		}
+	})
+}
+
+func TestLockedSkillUpdateAndActions(t *testing.T) {
+	const remote = "---\nname: alpha\n---\nremote\n"
+	f := newLockedFixture(t)
+	m := testModel(f.home, f.project, f.storage)
+	m.Update(tea.WindowSizeMsg{Width: 240, Height: 60})
+	press(m, "m")
+	labels := strings.Join(optionLabels(m), "\n")
+	for _, want := range []string{"Adopt into lazyskill store (i)", "Update in-place from source (U)", "Adopt & share with agents (S)"} {
+		if !strings.Contains(labels, want) {
+			t.Errorf("missing %q in:\n%s", want, labels)
+		}
+	}
+	if strings.Contains(labels, "Import & share") {
+		t.Errorf("generic import label for a locked skill:\n%s", labels)
+	}
+	special(m, tea.KeyEsc)
+
+	press(m, "U")
+	if m.dialog != nil || !strings.Contains(m.status, "alpha is already up to date") {
+		t.Fatalf("status = %q, dialog = %+v", m.status, m.dialog)
+	}
+
+	compare := "https://github.com/own/repo/compare/" + strings.Repeat("a", 40) + "..." + strings.Repeat("b", 40)
+	m.Update(checkUpdatesResult{results: []store.UpstreamCheckResult{{
+		Key: "alpha", ManagedBy: store.ManagedBySkillsProject, LockScope: agents.Project, State: store.CheckUpdateAvailable,
+		CurrentCommit: strings.Repeat("a", 40), RemoteCommit: strings.Repeat("b", 40), CompareURL: compare,
+	}}})
+	m.dialog = nil
+	m.tabs = 2
+	lines := m.previewLines()
+	for _, want := range []string{"Update available (aaaaaaa → bbbbbbb)", "Compare: " + compare, "Press U to update from source"} {
+		if !slices.Contains(lines, want) {
+			t.Errorf("missing %q in:\n%s", want, strings.Join(lines, "\n"))
+		}
+	}
+
+	// Edited after the last scan: the update still refuses and asks.
+	f.upstream(remote)
+	writeSkill(t, filepath.Join(f.dir, "SKILL.md"), "---\nname: alpha\n---\nmine\n")
+	press(m, "U")
+	if len(optionLabels(m)) != 3 || readFile(t, filepath.Join(f.dir, "SKILL.md")) != "---\nname: alpha\n---\nmine\n" {
+		t.Fatalf("stale scan: status = %q, dialog = %+v", m.status, m.dialog)
+	}
+}

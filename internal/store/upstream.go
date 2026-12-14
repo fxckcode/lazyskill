@@ -143,6 +143,15 @@ type UpstreamCheckResult struct {
 	URL           string             `json:"url,omitempty"`
 	Dirty         bool               `json:"dirty,omitempty"`
 	Error         string             `json:"error,omitempty"`
+	// ManagedBy and LockScope name the owner of the skill when lockfiles are
+	// checked too; Key is then the lockfile name of a skills CLI skill.
+	ManagedBy         string                    `json:"managed_by,omitempty"`
+	LockScope         string                    `json:"lock_scope,omitempty"`
+	SkillPath         string                    `json:"skill_path,omitempty"`
+	CurrentFolderHash string                    `json:"current_folder_hash,omitempty"`
+	RemoteFolderHash  string                    `json:"remote_folder_hash,omitempty"`
+	CompareURL        string                    `json:"compare_url,omitempty"`
+	LockState         skillslock.SkillLockState `json:"lock_state,omitempty"`
 }
 
 type UpstreamBatchOutcome string
@@ -165,13 +174,150 @@ type UpstreamBatchResult struct {
 	Ref            string               `json:"ref,omitempty"`
 	URL            string               `json:"url,omitempty"`
 	Error          string               `json:"error,omitempty"`
+	ManagedBy      string               `json:"managed_by,omitempty"`
+	LockScope      string               `json:"lock_scope,omitempty"`
 }
 
 func (s *Store) CheckUpstream(name string) (UpstreamCheckResult, error) {
 	return s.CheckUpstreamContext(context.Background(), name)
 }
 
-func (s *Store) CheckUpstreamContext(ctx context.Context, name string) (result UpstreamCheckResult, err error) {
+func (s *Store) CheckUpstreamContext(ctx context.Context, name string) (UpstreamCheckResult, error) {
+	batch := newCheckBatch()
+	defer batch.close()
+	return batch.checkStored(ctx, s, name)
+}
+
+// checkBatch shares what one check or update run learned about remotes: one
+// ls-remote per ref, one GitHub tree per repository and ref, and one clone per
+// repository. Its temporary files never touch the store or the lockfiles.
+type checkBatch struct {
+	github  *githubClient
+	dir     string
+	commits map[string]remoteAnswer
+	clones  map[string]*batchClone
+}
+
+type remoteAnswer struct {
+	commit string
+	err    error
+}
+
+type batchClone struct {
+	repo           *Store
+	work, revision string
+	err            error
+}
+
+// remoteSkill is a skill folder checked out from a remote.
+type remoteSkill struct {
+	repo           *Store
+	work, revision string
+	skill          DiscoveredSkill
+}
+
+func newCheckBatch() *checkBatch {
+	return &checkBatch{github: newGitHubClient(), commits: map[string]remoteAnswer{}, clones: map[string]*batchClone{}}
+}
+
+func (b *checkBatch) close() {
+	if b.dir != "" {
+		os.RemoveAll(b.dir)
+	}
+}
+
+func (b *checkBatch) tempDir(pattern string) (string, error) {
+	if b.dir == "" {
+		dir, err := os.MkdirTemp("", "lazyskill-check-")
+		if err != nil {
+			return "", err
+		}
+		b.dir = dir
+	}
+	return os.MkdirTemp(b.dir, pattern)
+}
+
+func (b *checkBatch) remoteCommit(ctx context.Context, remote, ref string) (string, error) {
+	key := remote + "\x00" + ref
+	answer, ok := b.commits[key]
+	if !ok {
+		answer.commit, answer.err = lsRemote(ctx, remote, ref)
+		b.commits[key] = answer
+	}
+	return answer.commit, answer.err
+}
+
+func lsRemote(ctx context.Context, remote, ref string) (string, error) {
+	refs := []string{"HEAD"}
+	if ref != "" {
+		refs = []string{ref}
+		if !strings.HasPrefix(ref, "refs/") {
+			refs = []string{"refs/heads/" + ref, ref}
+		}
+	}
+	args := append([]string{"-c", "protocol.ext.allow=never", "ls-remote", "--", remote}, refs...)
+	cmd := exec.CommandContext(ctx, "git", args...)
+	isolateGit(cmd)
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		return "", fmt.Errorf("check upstream: %w: %s", err, strings.TrimSpace(string(output)))
+	}
+	lines := strings.Split(string(output), "\n")
+	for _, wanted := range refs {
+		for _, line := range lines {
+			fields := strings.Fields(line)
+			if len(fields) >= 2 && (fields[1] == wanted || (!strings.HasPrefix(wanted, "refs/") && strings.HasSuffix(fields[1], "/"+wanted))) {
+				return fields[0], nil
+			}
+		}
+	}
+	return "", fmt.Errorf("upstream ref %q not found", ref)
+}
+
+// remoteSkill checks out ref of remote and finds the recorded skill in it.
+func (b *checkBatch) remoteSkill(ctx context.Context, remote, ref, skillPath, skillName string) (remoteSkill, error) {
+	clone, ok := b.clones[remote]
+	if !ok {
+		clone = &batchClone{}
+		var tmp string
+		if tmp, clone.err = b.tempDir("clone-"); clone.err == nil {
+			clone.work = checkoutDir(tmp, remote)
+			clone.repo, clone.err = cloneUpstreamContext(ctx, remote, clone.work)
+		}
+		b.clones[remote] = clone
+	}
+	if clone.err != nil {
+		return remoteSkill{}, clone.err
+	}
+	revision, err := clone.repo.resolveRef(ref)
+	if err != nil {
+		return remoteSkill{}, err
+	}
+	if clone.revision != revision {
+		if err := clone.repo.checkoutRevision(revision); err != nil {
+			return remoteSkill{}, err
+		}
+		clone.revision = revision
+	}
+	skill, err := ResolveRelocatedSkill(clone.work, skillPath, skillName)
+	if err != nil {
+		return remoteSkill{}, err
+	}
+	return remoteSkill{repo: clone.repo, work: clone.work, revision: revision, skill: skill}, nil
+}
+
+// apiFolderHash returns the tree SHA the GitHub API reports for a skill folder.
+// It reports false when the API cannot tell, including when followLinks is set
+// and the folder holds links whose targets that SHA does not cover.
+func (b *checkBatch) apiFolderHash(ctx context.Context, ownerRepo, ref, skillPath string, followLinks bool) (string, bool) {
+	tree, err := b.github.tree(ctx, ownerRepo, ref)
+	if err != nil || (followLinks && tree.hasLink(skillPath)) {
+		return "", false
+	}
+	return SkillFolderHashFromTree(tree, skillPath)
+}
+
+func (b *checkBatch) checkStored(ctx context.Context, s *Store, name string) (result UpstreamCheckResult, err error) {
 	result.Key = name
 	defer func() {
 		if err != nil {
@@ -197,41 +343,75 @@ func (s *Store) CheckUpstreamContext(ctx context.Context, name string) (result U
 	if err != nil {
 		return result, err
 	}
-	refs := []string{"HEAD"}
-	if source.Ref != "" {
-		refs = []string{source.Ref}
-		if !strings.HasPrefix(source.Ref, "refs/") {
-			refs = []string{"refs/heads/" + source.Ref, source.Ref}
+	if result.RemoteCommit, err = b.remoteCommit(ctx, remote, source.Ref); err != nil {
+		return result, err
+	}
+	if source.Commit != "" && result.RemoteCommit == source.Commit {
+		result.State = CheckUpToDate
+		return result, nil
+	}
+	// Without a skill path the whole repository is the skill.
+	unchanged := false
+	if source.SkillPath != "" {
+		result.SkillPath, result.CurrentFolderHash = source.SkillPath, source.FolderHash
+		if unchanged, err = b.storedFolderUnchanged(ctx, name, remote, source, &result); err != nil {
+			return result, err
 		}
 	}
-	args := append([]string{"-c", "protocol.ext.allow=never", "ls-remote", "--", remote}, refs...)
-	cmd := exec.CommandContext(ctx, "git", args...)
-	isolateGit(cmd)
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		return result, fmt.Errorf("check upstream: %w: %s", err, strings.TrimSpace(string(output)))
-	}
-	lines := strings.Split(string(output), "\n")
-	for _, ref := range refs {
-		for _, line := range lines {
-			fields := strings.Fields(line)
-			if len(fields) >= 2 && (fields[1] == ref || (!strings.HasPrefix(ref, "refs/") && strings.HasSuffix(fields[1], "/"+ref))) {
-				result.RemoteCommit = fields[0]
-				break
-			}
-		}
-		if result.RemoteCommit != "" {
-			break
-		}
-	}
-	if result.RemoteCommit == "" {
-		return result, fmt.Errorf("upstream ref %q not found", source.Ref)
+	if unchanged {
+		result.State = CheckUpToDate
+		return result, nil
 	}
 	result.State = CheckUpdateAvailable
-	if result.RemoteCommit == source.Commit {
-		result.State = CheckUpToDate
-	}
+	result.CompareURL = BuildGitHubCompareURL(source.Source, source.URL, source.Commit, result.RemoteCommit)
 	return result, nil
+}
+
+// storedFolderUnchanged reports whether an update would leave a stored skill as
+// it is: only its own folder counts, not the rest of the repository.
+func (b *checkBatch) storedFolderUnchanged(ctx context.Context, name, remote string, source Upstream, result *UpstreamCheckResult) (bool, error) {
+	if source.SourceType == SourceGitHub && source.Source != "" && source.FolderHash != "" {
+		if hash, ok := b.apiFolderHash(ctx, source.Source, source.Ref, source.SkillPath, source.ComputedHash != ""); ok {
+			result.RemoteFolderHash = hash
+			return hash == source.FolderHash, nil
+		}
+	}
+	found, err := b.remoteSkill(ctx, remote, source.Ref, source.SkillPath, cmp.Or(source.SkillName, name))
+	if err != nil {
+		return false, err
+	}
+	folderHash, err := found.repo.treeHash(found.revision, found.skill.FolderPath)
+	if err != nil {
+		return false, err
+	}
+	result.RemoteFolderHash = folderHash
+	tmp, err := b.tempDir("incoming-")
+	if err != nil {
+		return false, err
+	}
+	incoming := filepath.Join(tmp, "skill")
+	if err := exportSkillFolder(found.work, found.skill.FolderPath, incoming); err != nil {
+		return false, err
+	}
+	computed, err := skillslock.ComputeSkillFolderHash(incoming, "")
+	if err != nil {
+		return false, err
+	}
+	switch {
+	case found.skill.SkillPath != source.SkillPath:
+		return false, nil
+	case source.FolderHash != "":
+		return source.FolderHash == folderHash &&
+			(source.Commit == "" || source.ComputedHash == "" || source.ComputedHash == computed), nil
+	case source.ComputedHash == "":
+		return false, nil
+	case source.ComputedHash == computed:
+		return true, nil
+	}
+	// The skills CLI leaves out links that leave the folder, which the export
+	// copies.
+	installed, err := skillslock.ComputeSkillFolderHash(found.skill.AbsDir, "")
+	return err == nil && installed == source.ComputedHash, err
 }
 
 func (s *Store) upstreamKeys() ([]string, error) {
@@ -275,6 +455,47 @@ func (s *Store) CheckAllUpstreamsContext(ctx context.Context) ([]UpstreamCheckRe
 	return results, joined
 }
 
+// CheckAllUpstreamsWithLocksContext checks the stored skills and then the skills
+// the lockfiles of home and project track that the store does not cover. It
+// only reads the store and the lockfiles.
+func (s *Store) CheckAllUpstreamsWithLocksContext(ctx context.Context, home, project string) ([]UpstreamCheckResult, error) {
+	keys, err := s.upstreamKeys()
+	if err != nil {
+		return nil, err
+	}
+	batch := newCheckBatch()
+	defer batch.close()
+	results := make([]UpstreamCheckResult, 0, len(keys))
+	var joined error
+	add := func(label string, result UpstreamCheckResult, err error) {
+		if err != nil {
+			joined = errors.Join(joined, fmt.Errorf("%s: %w", label, err))
+		}
+		results = append(results, result)
+	}
+	for _, key := range keys {
+		if err := ctx.Err(); err != nil {
+			return results, err
+		}
+		result, err := batch.checkStored(ctx, s, key)
+		result.ManagedBy = ManagedByLazyskill
+		add(key, result, err)
+	}
+	snap := LoadLockSnapshot(home, project)
+	joined = errors.Join(joined, snap.GlobalErr, snap.LocalErr)
+	for _, locked := range lockedSkills(snap) {
+		if err := ctx.Err(); err != nil {
+			return results, err
+		}
+		if s.covers(home, project, locked, keys) {
+			continue
+		}
+		result, err := batch.checkLocked(ctx, home, project, locked)
+		add(locked.key, result, err)
+	}
+	return results, joined
+}
+
 func (s *Store) UpdateAllFromUpstream() ([]UpstreamBatchResult, error) {
 	keys, err := s.upstreamKeys()
 	if err != nil {
@@ -288,26 +509,35 @@ func (s *Store) UpdateSkillsFromUpstream(keys []string) ([]UpstreamBatchResult, 
 	var joined error
 	for _, key := range keys {
 		update, err := s.UpdateFromUpstreamResult(key)
-		result := UpstreamBatchResult{Key: key, PreviousCommit: update.PreviousCommit, Commit: update.Commit, Ref: update.Ref, URL: update.URL}
-		switch {
-		case errors.Is(err, ErrNoUpstream):
-			result.Outcome = BatchNoSource
-		case errors.Is(err, ErrSkillDirty):
-			result.Outcome = BatchDirty
-		case errors.Is(err, ErrUpstreamConflict):
-			result.Outcome = BatchConflict
-		case err != nil:
-			result.Outcome = BatchError
-		default:
-			result.Outcome = UpstreamBatchOutcome(update.Outcome)
-		}
-		if err != nil && !errors.Is(err, ErrNoUpstream) {
-			result.Error = err.Error()
+		result := batchResult(key, update, err)
+		if result.Error != "" {
 			joined = errors.Join(joined, fmt.Errorf("%s: %w", key, err))
 		}
 		results = append(results, result)
 	}
 	return results, joined
+}
+
+// batchResult reports one update of a batch. Error is set when the failure has
+// to be returned by the batch too.
+func batchResult(key string, update UpstreamUpdateResult, err error) UpstreamBatchResult {
+	result := UpstreamBatchResult{Key: key, PreviousCommit: update.PreviousCommit, Commit: update.Commit, Ref: update.Ref, URL: update.URL}
+	switch {
+	case errors.Is(err, ErrNoUpstream):
+		result.Outcome = BatchNoSource
+	case errors.Is(err, ErrSkillDirty):
+		result.Outcome = BatchDirty
+	case errors.Is(err, ErrUpstreamConflict):
+		result.Outcome = BatchConflict
+	case err != nil:
+		result.Outcome = BatchError
+	default:
+		result.Outcome = UpstreamBatchOutcome(update.Outcome)
+	}
+	if err != nil && !errors.Is(err, ErrNoUpstream) {
+		result.Error = err.Error()
+	}
+	return result
 }
 
 func (s *Store) UpstreamStatus(name string) (UpstreamStatus, error) {
@@ -509,7 +739,11 @@ func checkoutDir(tmp, remote string) string {
 }
 
 func cloneUpstream(remote, work string) (*Store, error) {
-	cmd := exec.Command("git", "-c", "protocol.ext.allow=never", "clone", "--no-checkout", "-c", "core.autocrlf=false", "--", remote, work)
+	return cloneUpstreamContext(context.Background(), remote, work)
+}
+
+func cloneUpstreamContext(ctx context.Context, remote, work string) (*Store, error) {
+	cmd := exec.CommandContext(ctx, "git", "-c", "protocol.ext.allow=never", "clone", "--no-checkout", "-c", "core.autocrlf=false", "--", remote, work)
 	isolateGit(cmd)
 	output, err := cmd.CombinedOutput()
 	if err != nil {

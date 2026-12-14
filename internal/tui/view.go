@@ -256,7 +256,7 @@ func (m *Model) skillRows(width, height int) []string {
 			dirty = "*"
 		}
 		update := ""
-		if m.updates[storeKey(&skill)].State == store.CheckUpdateAvailable {
+		if m.updates[m.updateKeyFor(skill)].State == store.CheckUpdateAvailable {
 			update = "↑"
 		}
 		rows = append(rows, listRow(skill.Name, fmt.Sprintf(" [%s%s%s] %dL", badges, dirty, update, linked), width, i == cursor))
@@ -401,9 +401,7 @@ func (m *Model) previewLines() []string {
 		if _, linked := skillBadges(*skill); linked > 0 {
 			lines = append(lines, fmt.Sprintf("Shared impact: edits apply to %d linked agent(s)", linked))
 		}
-		if update := m.updates[storeKey(skill)]; update.State == store.CheckUpdateAvailable {
-			lines = append(lines, fmt.Sprintf("  Update available (%s → %s)", shortCommit(update.CurrentCommit), shortCommit(update.RemoteCommit)))
-		}
+		lines = append(lines, updateLines("  ", m.updates[storeKey(skill)])...)
 		if m.dirty[skill.StorePath] {
 			lines = append(lines, "Local version: unsaved changes (*) — press u to save local version")
 		} else {
@@ -438,6 +436,12 @@ func (m *Model) previewLines() []string {
 		}
 	} else {
 		lines = append(lines, "", "Store: not imported (i to import)")
+		if provenance := m.lockedProvenance(*skill); provenance != nil {
+			lines = append(lines, updateLines("", m.updates[m.updateKeyFor(*skill)])...)
+			if gitBacked(provenance.SourceType) {
+				lines = append(lines, "Press U to update from source")
+			}
+		}
 	}
 	lines = append(lines, m.provenanceLines(*skill)...)
 	if len(skill.Installations) == 0 {
@@ -471,6 +475,23 @@ func (m *Model) previewLines() []string {
 		}
 	}
 	return wrap(strings.Join(lines, "\n"), m.layout().right-4)
+}
+
+// updateLines renders what the last source check found about a skill. The
+// commit a skills CLI installation came from may be unknown.
+func updateLines(indent string, update store.UpstreamCheckResult) []string {
+	if update.State != store.CheckUpdateAvailable {
+		return nil
+	}
+	line := indent + "Update available"
+	if update.CurrentCommit != "" && update.RemoteCommit != "" {
+		line += fmt.Sprintf(" (%s → %s)", shortCommit(update.CurrentCommit), shortCommit(update.RemoteCommit))
+	}
+	lines := []string{line}
+	if update.CompareURL != "" {
+		lines = append(lines, "Compare: "+inline(update.CompareURL))
+	}
+	return lines
 }
 
 // provenanceLines renders what the last scan found about the skill. Lockfile

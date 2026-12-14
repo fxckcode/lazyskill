@@ -52,10 +52,10 @@ func run(args []string, stdout, stderr io.Writer) error {
 	flags.StringVar(&opts.scope, "scope", agents.Global, "sharing scope (global or project)")
 	flags.BoolVar(&opts.keepCopy, "keep-copy", false, "do not replace the imported source with a link")
 	flags.BoolVar(&opts.fix, "fix", false, "remove broken links into the store")
-	flags.BoolVar(&opts.force, "force", false, "rename or delete despite warnings about potentially dangling links")
+	flags.BoolVar(&opts.force, "force", false, "rename or delete despite warnings about potentially dangling links; with update --upstream, overwrite locally modified lockfile skills")
 	flags.BoolVar(&opts.upstream, "upstream", false, "update from the installed Git source instead of saving a local version")
 	flags.BoolVar(&opts.check, "check", false, "check Git sources for available updates without modifying the store")
-	flags.BoolVar(&opts.all, "all", false, "apply update or --check to all stored skills")
+	flags.BoolVar(&opts.all, "all", false, "apply update or --check to all stored and lockfile skills")
 	ordered := interspersed(flags, args)
 	flags.Usage = func() {
 		if end := len(ordered) - 1; end >= 0 {

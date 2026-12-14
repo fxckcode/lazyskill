@@ -3,7 +3,6 @@ package store
 import (
 	"cmp"
 	"os"
-	"path"
 	"path/filepath"
 	"strings"
 
@@ -101,6 +100,17 @@ func (snap LockSnapshot) ProvenanceFor(home, project string, skill agents.Skill)
 	}
 	result.LockWarning = strings.Join(warnings, "; ")
 	return result
+}
+
+// LockKey returns the name under which the lockfile of the provenance scope
+// tracks a scanned skill, or "" when none does.
+func (snap LockSnapshot) LockKey(home, project string, skill agents.Skill) string {
+	names := lockNames(skill)
+	if key, _, ok := matchLock(snap.Local.Skills, names, agents.CanonicalSkillsDir(home, project, agents.Project), agents.Project, skill); ok {
+		return key
+	}
+	key, _, _ := matchLock(snap.Global.Skills, names, agents.CanonicalSkillsDir(home, project, agents.Global), agents.Global, skill)
+	return key
 }
 
 func installedIn(skill agents.Skill, scope string) bool {
@@ -234,31 +244,12 @@ func lockedUpstream(home, project, sourcePath string) (Upstream, bool) {
 	if entry.LockScope == "" {
 		return Upstream{}, false
 	}
-	switch entry.SourceType {
-	case SourceGitHub, SourceGitLab, SourceGit:
-	default:
+	remote, ok := lockedRemote(entry.SourceType, entry.Source, entry.SourceURL)
+	if !ok {
 		return Upstream{}, false
 	}
-	location := entry.SourceURL
-	if location == "" && entry.SourceType == SourceGitHub {
-		if parsed, err := ParseSource("https://github.com/" + entry.Source); err == nil && parsed.Source == entry.Source {
-			location = parsed.URL
-		}
-	}
-	// A relative path would depend on the working directory.
-	if !filepath.IsAbs(location) && !strings.HasPrefix(location, "https://") &&
-		!strings.HasPrefix(location, "ssh://") && !strings.HasPrefix(location, "git@") {
-		return Upstream{}, false
-	}
-	remote, err := gitRemote(location)
+	skillPath, err := lockedSkillPath(entry.SkillPath)
 	if err != nil {
-		return Upstream{}, false
-	}
-	skillPath := strings.ReplaceAll(entry.SkillPath, `\`, "/")
-	if !strings.EqualFold(path.Base(skillPath), "SKILL.md") {
-		skillPath = path.Join(skillPath, "SKILL.md")
-	}
-	if skillPath, err = cleanSubpath(skillPath); err != nil {
 		return Upstream{}, false
 	}
 	return Upstream{

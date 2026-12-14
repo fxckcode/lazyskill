@@ -12,6 +12,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 
 	"github.com/fxckcode/lazyskill/internal/agents"
+	"github.com/fxckcode/lazyskill/internal/skillslock"
 	"github.com/fxckcode/lazyskill/internal/store"
 )
 
@@ -223,14 +224,7 @@ func (m *Model) confirmImportShare(next func(*Model) tea.Cmd) {
 		m.setStatus("No installation to import", nil)
 		return
 	}
-	source := skill.Installations[0]
-	if m.focus == agentsPane {
-		if a := m.selectedAgent(); a != nil {
-			if i := installationFor(skill, a.ID, m.scope); i != nil {
-				source = *i
-			}
-		}
-	}
+	source := m.importSource(skill)
 	if source.Broken {
 		m.setStatus("Cannot import a broken installation", nil)
 		return
@@ -435,6 +429,8 @@ type upstreamResult struct {
 	name, key string
 	result    store.UpstreamUpdateResult
 	err       error
+	// Set for a lockfile skill, to ask again when it has local edits.
+	identity, lockScope, lockKey string
 }
 
 type checkUpdatesResult struct {
@@ -454,6 +450,11 @@ func shortCommit(hash string) string {
 }
 func (m *Model) upstreamUpdate() tea.Cmd {
 	skill := m.selectedSkill()
+	if skill != nil {
+		if provenance := m.lockedProvenance(*skill); provenance != nil {
+			return m.lockedUpstreamUpdate(*skill, provenance)
+		}
+	}
 	if skill == nil || !skill.InStore {
 		m.setStatus("Import a skill first; only Git-installed skills have a remote source", nil)
 		return nil
@@ -488,6 +489,76 @@ func (m *Model) upstreamUpdate() tea.Cmd {
 			}
 		}
 	})
+}
+
+// gitBacked reports whether a lockfile source type can be fetched again.
+func gitBacked(sourceType string) bool {
+	return sourceType == store.SourceGitHub || sourceType == store.SourceGitLab || sourceType == store.SourceGit
+}
+
+// lockedUpstreamUpdate updates in place a skill a skills lockfile manages.
+func (m *Model) lockedUpstreamUpdate(skill agents.Skill, provenance *store.SkillProvenance) tea.Cmd {
+	if !gitBacked(provenance.SourceType) {
+		m.dialog = &dialog{title: "Update from source · " + skill.Name, detail: "No Git source configured.\nThe skills lockfile does not record a Git repository for this skill."}
+		return nil
+	}
+	scope, key := provenance.LockScope, m.lockKeys[skill.Identity()]
+	if provenance.LockState == skillslock.StateModified {
+		m.modifiedLockDialog(skill, scope, key)
+		return nil
+	}
+	return m.runLockedUpdate(skill, scope, key, false)
+}
+
+func (m *Model) runLockedUpdate(skill agents.Skill, scope, key string, force bool) tea.Cmd {
+	home, project := m.home, m.project
+	message := upstreamResult{name: skill.Name, identity: skill.Identity(), lockScope: scope, lockKey: key}
+	managedBy := store.ManagedBySkillsProject
+	if scope == agents.Global {
+		managedBy = store.ManagedBySkillsGlobal
+	}
+	message.key = updateKey(managedBy, key)
+	m.busy = "Updating " + skill.Name + " from source"
+	return func() tea.Msg {
+		message.result, message.err = store.UpdateLockedSkill(home, project, scope, key, force)
+		return message
+	}
+}
+
+// modifiedLockDialog asks what to do with local edits of a locked skill. The
+// first option keeps them.
+func (m *Model) modifiedLockDialog(skill agents.Skill, scope, key string) {
+	unchanged := func() bool {
+		current := m.selectedSkill()
+		if current == nil || current.Identity() != skill.Identity() {
+			m.setStatus("The selection changed; nothing was done", nil)
+			return false
+		}
+		return true
+	}
+	lockfile := "skills-lock.json"
+	if scope == agents.Global {
+		lockfile = ".skill-lock.json"
+	}
+	m.dialog = &dialog{
+		title:  "Local changes · " + skill.Name,
+		detail: "The installed files differ from what " + lockfile + " records.\nUpdating from source in place would discard these edits.",
+		options: []dialogOption{
+			{"Adopt into lazyskill store (keep local edits)", func() tea.Cmd {
+				if !unchanged() {
+					return nil
+				}
+				return m.importSkill()
+			}},
+			{"Overwrite from source (discard local changes)", func() tea.Cmd {
+				if !unchanged() {
+					return nil
+				}
+				return m.runLockedUpdate(skill, scope, key, true)
+			}},
+			{"Cancel", func() tea.Cmd { return nil }},
+		},
+	}
 }
 
 func (m *Model) editSkill() tea.Cmd {
@@ -571,7 +642,13 @@ func (m *Model) actionsDialog() {
 		}})
 	}
 	if skill != nil {
-		if !skill.InStore {
+		if provenance := m.lockedProvenance(*skill); provenance != nil {
+			add("Adopt into lazyskill store (i)", "i")
+			if gitBacked(provenance.SourceType) {
+				add("Update in-place from source (U)", "U")
+			}
+			add("Adopt & share with agents (S)", "S")
+		} else if !skill.InStore {
 			add("Import into central store (i)", "i")
 			add("Import & share with agents (S)", "S")
 		} else {

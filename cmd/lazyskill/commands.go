@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -25,7 +26,7 @@ var commandUsage = map[string]string{
 	"import": "<path> [--name KEY] [--keep-copy]", "install": "<url|owner/repo[@skill]|path> [--skill NAME] [--name KEY] [--ref REF]",
 	"create": "<key> [--description TEXT]", "rename": "<old-key> <new-key> [--force]", "delete": "<key> [--force]", "duplicate": "<key> <new-key>",
 	"share": "<key> --agent ID|all [--scope global|project] [--include-undetected]", "unshare": "<key> --agent ID|all [--scope global|project] [--include-undetected]",
-	"update": "[<key> | --all] [--message TEXT | --upstream | --check]", "history": "<key>", "diff": "<key> [<from> [<to>]]",
+	"update": "[<key> | --all] [--message TEXT | --upstream [--force] | --check]", "history": "<key>", "diff": "<key> [<from> [<to>]]",
 	"checkout": "<key> <commit>", "restore": "<key> <commit>", "doctor": "[--fix]",
 }
 
@@ -42,8 +43,8 @@ func (o commandOptions) run(command string, args []string, home, project string,
 	if len(args) < limit[0] || len(args) > limit[1] {
 		return usageError{fmt.Errorf("wrong number of arguments for %s (try --help)", command)}
 	}
-	if o.force && command != "rename" && command != "delete" {
-		return usageError{errors.New("--force is only supported by rename and delete")}
+	if o.force && command != "rename" && command != "delete" && (command != "update" || !o.upstream) {
+		return usageError{errors.New("--force is only supported by rename, delete, and update --upstream")}
 	}
 	if o.includeUndetected && command != "share" && command != "unshare" {
 		return usageError{errors.New("--include-undetected is only supported by share and unshare")}
@@ -237,30 +238,29 @@ func (o commandOptions) run(command string, args []string, home, project string,
 		}
 		err = linkErr
 	case "update":
-		if o.check {
-			if o.all {
-				results, checkErr := storage.CheckAllUpstreams()
-				if o.json {
-					return errors.Join(checkErr, encode.Encode(results))
-				}
-				if len(results) == 0 {
-					_, err = fmt.Fprintln(out, "No stored skills to check.")
-				}
-				for _, result := range results {
-					_, writeErr := fmt.Fprintf(out, "%s: %s\n", result.Key, result.State)
-					err = errors.Join(err, writeErr)
-				}
-				return errors.Join(checkErr, err)
+		switch {
+		case o.check && o.all:
+			results, checkErr := storage.CheckAllUpstreamsWithLocksContext(context.Background(), home, project)
+			if o.json {
+				return errors.Join(checkErr, encode.Encode(results))
 			}
-			result, checkErr := storage.CheckUpstream(name)
+			if len(results) == 0 {
+				_, err = fmt.Fprintln(out, "No stored skills to check.")
+			}
+			for _, result := range results {
+				err = errors.Join(err, printCheck(out, result))
+			}
+			return errors.Join(checkErr, err)
+		case o.check:
+			result, checkErr := checkUpdate(storage, home, project, name)
 			if o.json {
 				return errors.Join(checkErr, encode.Encode(result))
 			}
-			_, err = fmt.Fprintf(out, "%s: %s\n", result.Key, result.State)
-			return errors.Join(checkErr, err)
-		}
-		if o.all {
-			results, updateErr := storage.UpdateAllFromUpstream()
+			return errors.Join(checkErr, printCheck(out, result))
+		case o.all:
+			targets, targetErr := storage.AllUpdateTargets(home, project)
+			results, updateErr := storage.UpdateSelectedSources(home, project, targets, o.force)
+			updateErr = errors.Join(targetErr, updateErr)
 			if o.json {
 				return errors.Join(updateErr, encode.Encode(results))
 			}
@@ -268,13 +268,12 @@ func (o commandOptions) run(command string, args []string, home, project string,
 				_, err = fmt.Fprintln(out, "No stored skills to update.")
 			}
 			for _, result := range results {
-				_, writeErr := fmt.Fprintf(out, "%s: %s\n", result.Key, result.Outcome)
+				_, writeErr := fmt.Fprintf(out, "%s: %s%s\n", singleLine(result.Key), result.Outcome, lockTag(result.LockScope))
 				err = errors.Join(err, writeErr)
 			}
 			return errors.Join(updateErr, err)
-		}
-		if o.upstream {
-			result, updateErr := storage.UpdateFromUpstreamResult(name)
+		case o.upstream:
+			result, updateErr := updateFromSource(storage, home, project, name, o.force)
 			if updateErr != nil {
 				return updateErr
 			}
@@ -283,14 +282,19 @@ func (o commandOptions) run(command string, args []string, home, project string,
 			}
 			switch result.Outcome {
 			case store.UpstreamUpdated:
-				_, err = fmt.Fprintf(out, "Updated %s from source (%s -> %s)\n", name, shortHash(result.PreviousCommit), shortHash(result.Commit))
+				// An installation may not record the commit it came from.
+				change := shortHash(result.Commit)
+				if result.PreviousCommit != "" {
+					change = shortHash(result.PreviousCommit) + " -> " + change
+				}
+				_, err = fmt.Fprintf(out, "Updated %s from source (%s)\n", name, change)
 			case store.UpstreamUpToDate:
 				_, err = fmt.Fprintf(out, "%s is already up to date (%s)\n", name, shortHash(result.Commit))
 			case store.UpstreamPinned:
 				_, err = fmt.Fprintf(out, "%s is pinned to %s (%s); not updated\n", name, result.Ref, shortHash(result.Commit))
 			}
 			return err
-		} else {
+		default:
 			err = storage.UpdateSkill(name, o.message)
 		}
 	case "history":
@@ -367,6 +371,55 @@ func (o commandOptions) run(command string, args []string, home, project string,
 		return err
 	}
 	return writeText("result", command+" "+name+": ok")
+}
+
+// checkUpdate checks a stored skill, or the lockfile skill of that name when the
+// store has none.
+func checkUpdate(storage *store.Store, home, project, name string) (store.UpstreamCheckResult, error) {
+	target, err := storage.ResolveUpdateTarget(home, project, name)
+	if err != nil && !errors.Is(err, store.ErrInvalidSkillName) {
+		return store.UpstreamCheckResult{Key: name, State: store.CheckError, Error: err.Error()}, err
+	}
+	if target.LockScope != "" {
+		return store.CheckLockedSkill(context.Background(), home, project, target.LockScope, target.Key)
+	}
+	return storage.CheckUpstream(name)
+}
+
+// updateFromSource updates a stored skill, or the lockfile skill of that name
+// when the store has none.
+func updateFromSource(storage *store.Store, home, project, name string, force bool) (store.UpstreamUpdateResult, error) {
+	target, err := storage.ResolveUpdateTarget(home, project, name)
+	if err != nil {
+		return store.UpstreamUpdateResult{}, err
+	}
+	if target.LockScope == "" {
+		return storage.UpdateFromUpstreamResult(name)
+	}
+	result, err := store.UpdateLockedSkill(home, project, target.LockScope, target.Key, force)
+	if errors.Is(err, store.ErrSkillDirty) {
+		err = fmt.Errorf("%w; use --force to overwrite it, or import it to keep the edits", err)
+	}
+	return result, err
+}
+
+func lockTag(scope string) string {
+	if scope == "" {
+		return ""
+	}
+	return " [skills:" + scope + "]"
+}
+
+func printCheck(out io.Writer, result store.UpstreamCheckResult) error {
+	line := fmt.Sprintf("%s: %s%s", singleLine(result.Key), result.State, lockTag(result.LockScope))
+	if result.Dirty {
+		line += " [dirty]"
+	}
+	if result.CompareURL != "" {
+		line += "\n  Compare: " + result.CompareURL
+	}
+	_, err := fmt.Fprintln(out, line)
+	return err
 }
 
 // skillReport is the JSON form of a skill in list and show.
