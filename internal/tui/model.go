@@ -226,18 +226,24 @@ func (m *Model) refresh() {
 func (m *Model) applyFilter(selected *agents.Skill) {
 	query := strings.ToLower(strings.TrimSpace(m.query))
 	m.matches = m.matches[:0]
-	match := -1
+	match, pathMatch := -1, -1
 	for i, skill := range m.skills {
 		if !strings.Contains(strings.ToLower(skill.Name+" "+skill.Description), query) {
 			continue
 		}
-		if selected != nil && (skill.Name == selected.Name ||
-			(selected.InStore && skill.StorePath == selected.StorePath)) {
-			match = len(m.matches)
+		if selected != nil {
+			if skill.Name == selected.Name {
+				match = len(m.matches)
+			}
+			if selected.InStore && skill.StorePath == selected.StorePath {
+				pathMatch = len(m.matches)
+			}
 		}
 		m.matches = append(m.matches, i)
 	}
-	if match >= 0 {
+	if pathMatch >= 0 {
+		m.cursor[skillsPane] = pathMatch
+	} else if match >= 0 {
 		m.cursor[skillsPane] = match
 	} else {
 		m.cursor[skillsPane] = 0

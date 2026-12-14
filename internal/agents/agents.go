@@ -60,7 +60,10 @@ type Skill struct {
 }
 
 func Scan(homeDir, projectDir, storeDir string) ([]Skill, error) {
-	skills := make(map[string]*Skill)
+	var skills []*Skill
+	storedByKey := make(map[string]*Skill)
+	storedByName := make(map[string][]*Skill)
+	localByName := make(map[string]*Skill)
 	storeRoot := ""
 	if storeDir != "" {
 		resolved, err := filepath.EvalSymlinks(storeDir)
@@ -92,6 +95,7 @@ func Scan(homeDir, projectDir, storeDir string) ([]Skill, error) {
 			}
 			path := filepath.Join(dir, entry.Name())
 			installation := Installation{AgentID: agentID, Scope: scope, Path: path}
+			linkedKey := ""
 			info, err := os.Lstat(path)
 			if err != nil {
 				return err
@@ -117,6 +121,9 @@ func Scan(homeDir, projectDir, storeDir string) ([]Skill, error) {
 					rel, err := filepath.Rel(storeRoot, resolved)
 					installation.PointsToStore = err == nil && rel != "." && rel != ".." &&
 						!strings.HasPrefix(rel, ".."+string(filepath.Separator))
+					if installation.PointsToStore {
+						linkedKey, _, _ = strings.Cut(rel, string(filepath.Separator))
+					}
 				}
 				info, err = os.Stat(resolved)
 				if err != nil {
@@ -149,16 +156,26 @@ func Scan(homeDir, projectDir, storeDir string) ([]Skill, error) {
 				return err
 			}
 			name, description := metadata(content, fallback)
-			skill, exists := skills[name]
-			if !exists {
-				skill = &Skill{Name: name, Description: description, Content: string(content)}
-				skills[name] = skill
-			}
 			if agentID == "" {
-				skill.InStore, skill.StorePath = true, path
-			} else {
-				skill.Installations = append(skill.Installations, installation)
+				skill := &Skill{Name: name, Description: description, Content: string(content), InStore: true, StorePath: path}
+				storedByKey[entry.Name()] = skill
+				storedByName[name] = append(storedByName[name], skill)
+				skills = append(skills, skill)
+				continue
 			}
+			skill := storedByKey[linkedKey]
+			if candidates := storedByName[name]; skill == nil && len(candidates) == 1 {
+				skill = candidates[0]
+			}
+			if skill == nil {
+				skill = localByName[name]
+				if skill == nil {
+					skill = &Skill{Name: name, Description: description, Content: string(content)}
+					localByName[name] = skill
+					skills = append(skills, skill)
+				}
+			}
+			skill.Installations = append(skill.Installations, installation)
 		}
 		return nil
 	}
@@ -174,11 +191,18 @@ func Scan(homeDir, projectDir, storeDir string) ([]Skill, error) {
 		}
 	}
 
+	for _, sameName := range storedByName {
+		if len(sameName) > 1 {
+			for _, skill := range sameName {
+				skill.Name = filepath.Base(skill.StorePath)
+			}
+		}
+	}
 	result := make([]Skill, 0, len(skills))
 	for _, skill := range skills {
 		result = append(result, *skill)
 	}
-	sort.Slice(result, func(i, j int) bool { return result[i].Name < result[j].Name })
+	sort.SliceStable(result, func(i, j int) bool { return result[i].Name < result[j].Name })
 	return result, nil
 }
 

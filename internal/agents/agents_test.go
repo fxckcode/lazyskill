@@ -101,6 +101,39 @@ func TestScanStoreAndSymlinks(t *testing.T) {
 	}
 }
 
+func TestScanKeepsStoredSkillsWithMatchingNamesSeparate(t *testing.T) {
+	home, project, store := t.TempDir(), t.TempDir(), t.TempDir()
+	first, second := filepath.Join(store, "first"), filepath.Join(store, "second")
+	firstBody := "---\nname: shared\ndescription: first skill\n---\n"
+	secondBody := "---\nname: shared\ndescription: second skill\n---\n"
+	writeTestSkill(t, filepath.Join(first, "SKILL.md"), firstBody)
+	writeTestSkill(t, filepath.Join(second, "SKILL.md"), secondBody)
+	firstLink := filepath.Join(home, ".claude/skills", "first-alias")
+	secondLink := filepath.Join(project, ".pi/skills", "second-alias.md")
+	linkTestSkill(t, first, firstLink)
+	linkTestSkill(t, filepath.Join(second, "SKILL.md"), secondLink)
+	writeTestSkill(t, filepath.Join(home, ".codex/skills", "shared.md"), "---\nname: shared\n---\n# Independent")
+
+	skills, err := Scan(home, project, store)
+	if err != nil || len(skills) != 3 {
+		t.Fatalf("expected two stored skills and the independent local copy: %+v, %v", skills, err)
+	}
+	for i, tc := range []struct{ path, body, description, link string }{
+		{first, firstBody, "first skill", firstLink},
+		{second, secondBody, "second skill", secondLink},
+	} {
+		got := skills[i]
+		if !got.InStore || got.Name != filepath.Base(tc.path) || got.StorePath != tc.path ||
+			got.Content != tc.body || got.Description != tc.description || len(got.Installations) != 1 ||
+			got.Installations[0].Path != tc.link || !got.Installations[0].PointsToStore {
+			t.Errorf("unexpected stored skill: %+v", got)
+		}
+	}
+	if skills[2].Name != "shared" || skills[2].InStore || len(skills[2].Installations) != 1 {
+		t.Errorf("unexpected independent local skill: %+v", skills[2])
+	}
+}
+
 func TestScanEmptyAndError(t *testing.T) {
 	root := t.TempDir()
 	if skills, err := Scan(root, "", filepath.Join(root, "missing")); err != nil || len(skills) != 0 {
