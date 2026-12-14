@@ -38,15 +38,17 @@ never initialize a Git store.
 
 | Command | Action |
 | --- | --- |
+| `agents [--json]` | List supported agents and their detection status |
 | `list`, `show <skill-or-path>` | List discovered skills or read the selected skill |
 | `import <path> [--name <key>] [--keep-copy]` | Adopt a local Markdown file or skill directory; never overwrite an existing store key |
 | `install <git-url> [--name <key>] [--ref <branch/tag/commit>]` | Install a Git repository with a root `SKILL.md`; a commit or tag pins the install |
 | `create <key> [--description <text>]`, `edit <skill-or-path>` | Create a starter skill or open the file in `$VISUAL` / `$EDITOR` |
 | `rename <key> <new-key> [--force]`, `delete <key> [--force]` | Move or remove a skill and update or remove its managed agent links. Both refuse an incomplete registry unless forced; rename also refuses stale registered links. |
 | `duplicate <key> <new-key>` | Copy a stored skill under a new manifest name and save its initial snapshot |
-| `share <key> --agent <id\|all> [--scope global\|project]` | Link a skill to one agent or all agents |
-| `unshare <key> --agent <id\|all> [--scope global\|project]` | Remove managed links without removing local copies |
-| `update <key> [--message <text>]`, `update <key> --upstream` | Save a local snapshot or merge a Git update without touching the store on a conflict |
+| `share <key> --agent <id\|all> [--scope global\|project] [--include-undetected]` | Link a skill to one agent; `all` targets detected agents by default, or all supported agents with `--include-undetected` |
+| `unshare <key> --agent <id\|all> [--scope global\|project] [--include-undetected]` | Remove managed links without removing local copies; `all` targets detected agents and existing managed links by default |
+| `update <key> [--message <text>]` | Save a local version without fetching from a remote |
+| `update <key> --upstream` | Update from the installed Git source; conflicts leave the stored skill unchanged |
 | `history <key>`, `diff <key> [<from> [<to>]]` | Show versions, working changes, a commit patch, or a diff between two versions |
 | `restore <key> <commit>` / `checkout <key> <commit>` | Restore a saved snapshot with a new commit; works after a delete |
 | `doctor [--fix]` | Check store and installation health. With `--fix`, recover interrupted operations, repair a corrupt or missing registry using its last-known-good snapshot if available, and remove only owned broken links. |
@@ -93,13 +95,14 @@ to the directory you launch from or set with `--dir`.
 | `[` / `]` | Switch between Content, Diff, and Info tabs |
 | `/`, then Enter or Esc | Filter by skill name or description; Esc again clears the filter |
 | `i` | Import the selected skill and link its source installation |
-| `I` / `U` | Install from Git / update from the selected skill’s upstream |
+| `I` / `U` | Install from Git source / update from installed Git source |
 | `n` / `e` / `R` / `x` | Create, edit, rename, or delete a skill |
 | `y` / `z` | Duplicate the selected skill or restore a deleted skill |
 | `g` | Switch between global and project sharing scope |
-| Space / `s` | Share or unshare the selected agent in the Agents pane |
-| `S` | Batch share or unshare in the active scope |
-| `u` | Save the selected stored skill as a new Git snapshot |
+| `a` | Toggle visibility of undetected agents |
+| Space / `s` | Toggle sharing or open guided sharing |
+| `S` | Open guided share or unshare in the active scope |
+| `u` | Save local version (Git snapshot) |
 | Enter / `c` | Confirm restore of the selected version in the Versions pane |
 | `v` | Pin or clear the first version for comparison |
 | `J` / `K`, Page Up / Page Down, mouse wheel | Scroll the preview or diff |

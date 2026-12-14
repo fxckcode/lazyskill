@@ -507,3 +507,106 @@ func TestInstallPinAndConflictSafeUpstreamUpdates(t *testing.T) {
 		t.Fatalf("conflicting update changed the store: %s", got)
 	}
 }
+
+func TestUpstreamStatusAndMissingSource(t *testing.T) {
+	s := New(filepath.Join(t.TempDir(), "store"))
+	writeFile(t, filepath.Join(s.Path, "guide", "SKILL.md"), "# Guide")
+	status, err := s.UpstreamStatus("guide")
+	if err != nil || status.HasSource || status.Dirty {
+		t.Fatalf("status = %+v, %v", status, err)
+	}
+	if _, err := os.Stat(filepath.Join(s.Path, ".git")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("read initialized store: %v", err)
+	}
+	_, err = s.UpdateFromUpstreamResult("guide")
+	if !errors.Is(err, ErrNoUpstream) {
+		t.Fatalf("missing source error = %v", err)
+	}
+}
+
+func TestUpdateFromUpstreamResultAllStates(t *testing.T) {
+	root := t.TempDir()
+	upstream := New(filepath.Join(root, "upstream"))
+	if err := upstream.EnsureInit(); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(upstream.Path, "SKILL.md"), "initial\n")
+	gitRun(t, upstream, "add", "--", "SKILL.md")
+	gitRun(t, upstream, "commit", "-m", "Base")
+	base := gitRun(t, upstream, "rev-parse", "HEAD")
+
+	storage := New(filepath.Join(root, "store"))
+	if _, err := storage.CreateSkill("local", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := storage.UpdateFromUpstreamResult("local"); !errors.Is(err, ErrNoUpstream) {
+		t.Fatalf("local skill update error = %v, want ErrNoUpstream", err)
+	}
+
+	if err := storage.InstallFromGit(upstream.Path, "", "guide"); err != nil {
+		t.Fatal(err)
+	}
+	if err := storage.InstallFromGit(upstream.Path, base, "pinned"); err != nil {
+		t.Fatal(err)
+	}
+
+	status, err := storage.UpstreamStatus("guide")
+	if err != nil || !status.HasSource || status.Dirty || status.Pinned {
+		t.Fatalf("trackable clean status = %+v, %v", status, err)
+	}
+	upToDate, err := storage.UpdateFromUpstreamResult("guide")
+	if err != nil || upToDate.Outcome != UpstreamUpToDate || upToDate.Commit != base {
+		t.Fatalf("up_to_date result = %+v, %v", upToDate, err)
+	}
+
+	pinnedStatus, err := storage.UpstreamStatus("pinned")
+	if err != nil || !pinnedStatus.HasSource || !pinnedStatus.Pinned {
+		t.Fatalf("pinned status = %+v, %v", pinnedStatus, err)
+	}
+	pinnedRes, err := storage.UpdateFromUpstreamResult("pinned")
+	if err != nil || pinnedRes.Outcome != UpstreamPinned || pinnedRes.Commit != base {
+		t.Fatalf("pinned result = %+v, %v", pinnedRes, err)
+	}
+
+	guideFile := filepath.Join(storage.Path, "guide", "SKILL.md")
+	writeFile(t, guideFile, "unsaved edit\n")
+	dirtyStatus, err := storage.UpstreamStatus("guide")
+	if err != nil || !dirtyStatus.Dirty {
+		t.Fatalf("dirty status = %+v, %v", dirtyStatus, err)
+	}
+	if _, err := storage.UpdateFromUpstreamResult("guide"); !errors.Is(err, ErrSkillDirty) {
+		t.Fatalf("dirty update error = %v, want ErrSkillDirty", err)
+	}
+
+	writeFile(t, guideFile, "initial\n")
+	writeFile(t, filepath.Join(storage.Path, "guide", "local.txt"), "local addition\n")
+	if err := storage.UpdateSkill("guide", "Save local addition"); err != nil {
+		t.Fatal(err)
+	}
+
+	writeFile(t, filepath.Join(upstream.Path, "SKILL.md"), "upstream updated\n")
+	gitRun(t, upstream, "commit", "-am", "Upstream change")
+	updatedHead := gitRun(t, upstream, "rev-parse", "HEAD")
+
+	updatedRes, err := storage.UpdateFromUpstreamResult("guide")
+	if err != nil || updatedRes.Outcome != UpstreamUpdated || updatedRes.PreviousCommit != base || updatedRes.Commit != updatedHead {
+		t.Fatalf("updated result = %+v, %v", updatedRes, err)
+	}
+	assertContent(t, guideFile, "upstream updated\n")
+
+	writeFile(t, guideFile, "local conflicting line\n")
+	if err := storage.UpdateSkill("guide", "Local conflicting change"); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(upstream.Path, "SKILL.md"), "upstream conflicting line\n")
+	gitRun(t, upstream, "commit", "-am", "Upstream conflict")
+	storeHead := gitRun(t, storage, "rev-parse", "HEAD")
+
+	if _, err := storage.UpdateFromUpstreamResult("guide"); !errors.Is(err, ErrUpstreamConflict) {
+		t.Fatalf("conflict error = %v, want ErrUpstreamConflict", err)
+	}
+	assertContent(t, guideFile, "local conflicting line\n")
+	if got := gitRun(t, storage, "rev-parse", "HEAD"); got != storeHead {
+		t.Fatalf("conflicting update modified store HEAD: %s vs %s", got, storeHead)
+	}
+}

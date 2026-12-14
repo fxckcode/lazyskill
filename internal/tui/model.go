@@ -2,6 +2,7 @@ package tui
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -35,6 +36,7 @@ type Model struct {
 	skills              []agents.Skill
 	matches             []int
 	versions            []store.Version
+	upstream            *store.UpstreamStatus
 	focus               pane
 	cursor              [paneCount]int
 	scope               string
@@ -83,6 +85,7 @@ type previewResult struct {
 	id, offset int
 	history    bool
 	versions   []store.Version
+	upstream   *store.UpstreamStatus
 	hash, diff string
 	err        error
 }
@@ -135,6 +138,7 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.setStatus("Load preview failed", msg.err)
 			} else if msg.history {
 				m.versions = msg.versions
+				m.upstream = msg.upstream
 				for i, version := range m.versions {
 					if version.Hash == msg.hash {
 						m.cursor[versionsPane] = i
@@ -193,6 +197,26 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, tick()
 	case editorResult:
 		m.setStatus("Editor closed", msg.err)
+		return m, m.refresh()
+	case upstreamResult:
+		m.busy = ""
+		if errors.Is(msg.err, store.ErrUpstreamConflict) {
+			m.status, m.failed = "Upstream merge conflict for "+msg.name, true
+			m.dialog = &dialog{title: "Upstream merge conflict · " + msg.name, detail: "Local edits conflicted with upstream; the stored skill was left unchanged.\n\n" + msg.err.Error()}
+			return m, nil
+		}
+		if msg.err != nil {
+			m.setStatus("Update from source failed", msg.err)
+			return m, nil
+		}
+		switch msg.result.Outcome {
+		case store.UpstreamUpdated:
+			m.setStatus(fmt.Sprintf("Updated %s from source (%s → %s)", msg.name, shortCommit(msg.result.PreviousCommit), shortCommit(msg.result.Commit)), nil)
+		case store.UpstreamUpToDate:
+			m.setStatus(fmt.Sprintf("%s is already up to date (%s)", msg.name, shortCommit(msg.result.Commit)), nil)
+		case store.UpstreamPinned:
+			m.setStatus(fmt.Sprintf("%s is pinned to %s (%s); not updated", msg.name, msg.result.Ref, shortCommit(msg.result.Commit)), nil)
+		}
 		return m, m.refresh()
 	case operationResult:
 		m.busy = ""
@@ -663,6 +687,7 @@ func (m *Model) startPreview() (context.Context, int) {
 func (m *Model) loadVersionsAt(hash string, offset int) {
 	ctx, id := m.startPreview()
 	m.versions = nil
+	m.upstream = nil
 	m.diff = ""
 	m.cursor[versionsPane], m.previewOffset = 0, 0
 	skill := m.selectedSkill()
@@ -674,7 +699,11 @@ func (m *Model) loadVersionsAt(hash string, offset int) {
 	m.reading = true
 	m.previewCmd = func() tea.Msg {
 		versions, err := storage.HistoryContext(ctx, key)
-		return previewResult{id: id, history: true, versions: versions, hash: hash, offset: offset, err: err}
+		status, statusErr := storage.UpstreamStatusContext(ctx, key)
+		if err == nil {
+			err = statusErr
+		}
+		return previewResult{id: id, history: true, versions: versions, upstream: &status, hash: hash, offset: offset, err: err}
 	}
 }
 

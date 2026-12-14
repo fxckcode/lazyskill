@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -65,6 +66,52 @@ func (s *Store) Upstream(name string) (Upstream, error) {
 	return source, err
 }
 
+var (
+	ErrNoUpstream       = errors.New("no Git upstream configured")
+	ErrSkillDirty       = errors.New("skill has unsaved local changes")
+	ErrUpstreamConflict = errors.New("upstream update could not be merged")
+)
+
+type UpstreamStatus struct {
+	HasSource bool     `json:"has_source"`
+	Source    Upstream `json:"source,omitempty"`
+	Dirty     bool     `json:"dirty"`
+	Pinned    bool     `json:"pinned"`
+}
+type UpstreamOutcome string
+
+const (
+	UpstreamUpdated  UpstreamOutcome = "updated"
+	UpstreamUpToDate UpstreamOutcome = "up_to_date"
+	UpstreamPinned   UpstreamOutcome = "pinned"
+)
+
+type UpstreamUpdateResult struct {
+	Outcome        UpstreamOutcome `json:"outcome"`
+	PreviousCommit string          `json:"previous_commit,omitempty"`
+	Commit         string          `json:"commit,omitempty"`
+	Ref            string          `json:"ref,omitempty"`
+	URL            string          `json:"url,omitempty"`
+}
+
+func (s *Store) UpstreamStatus(name string) (UpstreamStatus, error) {
+	return s.UpstreamStatusContext(context.Background(), name)
+}
+func (s *Store) UpstreamStatusContext(ctx context.Context, name string) (UpstreamStatus, error) {
+	dirty, err := s.IsDirtyContext(ctx, name)
+	if err != nil {
+		return UpstreamStatus{}, err
+	}
+	source, err := s.Upstream(name)
+	if errors.Is(err, os.ErrNotExist) {
+		return UpstreamStatus{Dirty: dirty}, nil
+	}
+	if err != nil {
+		return UpstreamStatus{}, err
+	}
+	return UpstreamStatus{HasSource: true, Source: source, Dirty: dirty, Pinned: source.Pinned}, nil
+}
+
 func (s *Store) InstallFromGit(url, ref, name string) error {
 	return s.lock(func() error {
 		if err := validateName(name); err != nil {
@@ -80,22 +127,47 @@ func (s *Store) InstallFromGit(url, ref, name string) error {
 }
 
 func (s *Store) UpdateFromUpstream(name string) error {
-	return s.lock(func() error {
+	_, err := s.UpdateFromUpstreamResult(name)
+	return err
+}
+
+func (s *Store) UpdateFromUpstreamResult(name string) (result UpstreamUpdateResult, err error) {
+	err = s.lock(func() error {
 		source, err := s.Upstream(name)
+		if errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("%w: imported or created locally; only Git-installed skills have a remote source", ErrNoUpstream)
+		}
 		if err != nil {
 			return fmt.Errorf("read upstream for %s: %w", name, err)
 		}
-		if dirty, err := s.IsDirty(name); err != nil || dirty {
-			if err != nil {
-				return err
-			}
-			return fmt.Errorf("skill %s has unsaved changes; save a snapshot before updating", name)
+		dirty, err := s.IsDirty(name)
+		if err != nil {
+			return err
 		}
+		if dirty {
+			return fmt.Errorf("%w: save a local version before updating", ErrSkillDirty)
+		}
+		result = UpstreamUpdateResult{PreviousCommit: source.Commit, Commit: source.Commit, Ref: source.Ref, URL: source.URL}
 		if source.Pinned {
+			result.Outcome = UpstreamPinned
 			return nil
 		}
-		return s.syncUpstream(name, source)
+		if err := s.syncUpstream(name, source); err != nil {
+			return err
+		}
+		updated, err := s.Upstream(name)
+		if err != nil {
+			return err
+		}
+		result.Commit = updated.Commit
+		if updated.Commit == source.Commit {
+			result.Outcome = UpstreamUpToDate
+		} else {
+			result.Outcome = UpstreamUpdated
+		}
+		return nil
 	})
+	return result, err
 }
 
 func gitRemote(raw string) (string, error) {
@@ -211,7 +283,7 @@ func (s *Store) syncUpstream(name string, source Upstream) error {
 			return err
 		}
 		if _, err := repo.git("merge", "--no-ff", "--no-edit", revision); err != nil {
-			return fmt.Errorf("upstream update could not be merged; stored skill was not changed: %w", err)
+			return fmt.Errorf("%w; stored skill was not changed: %w", ErrUpstreamConflict, err)
 		}
 	}
 	if err := os.Rename(filepath.Join(work, ".git"), filepath.Join(tmp, "upstream.git")); err != nil {

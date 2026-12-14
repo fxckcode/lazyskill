@@ -3,6 +3,7 @@ package tui
 import (
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -749,5 +750,134 @@ func TestImportAndShareOnSourceAgentDoesNotUnshare(t *testing.T) {
 	}
 	if target, err := os.Readlink(source); err != nil || target != filepath.Join(storage.Path, "guide", "SKILL.md") {
 		t.Fatalf("source symlink missing or unshared: target=%q, err=%v", target, err)
+	}
+}
+
+func TestUpdateFromSourceLocalOnly(t *testing.T) {
+	home, project, storage := newTestPaths(t)
+	if _, err := storage.CreateSkill("guide", ""); err != nil {
+		t.Fatal(err)
+	}
+	m := testModel(home, project, storage)
+	press(m, "U")
+	if m.dialog == nil || !strings.Contains(m.dialog.detail, "No Git source configured") {
+		t.Fatalf("expected local-only dialog, got %+v", m.dialog)
+	}
+}
+
+func TestUpdateFromSourceAllStatesAndInfoTab(t *testing.T) {
+	home, project, storage := newTestPaths(t)
+	upstreamDir := filepath.Join(t.TempDir(), "upstream")
+	gitUpstream := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", upstreamDir}, args...)...)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	if err := os.MkdirAll(upstreamDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	gitUpstream("init")
+	gitUpstream("config", "--local", "user.name", "test")
+	gitUpstream("config", "--local", "user.email", "test@local")
+	gitUpstream("config", "--local", "commit.gpgsign", "false")
+	writeSkill(t, filepath.Join(upstreamDir, "SKILL.md"), "base line\n")
+	gitUpstream("add", "SKILL.md")
+	gitUpstream("commit", "-m", "Base")
+	base := gitUpstream("rev-parse", "HEAD")
+
+	if _, err := storage.CreateSkill("alocal", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := storage.InstallFromGit(upstreamDir, "", "guide"); err != nil {
+		t.Fatal(err)
+	}
+	if err := storage.InstallFromGit(upstreamDir, base, "pinned"); err != nil {
+		t.Fatal(err)
+	}
+
+	m := testModel(home, project, storage)
+	m.Update(tea.WindowSizeMsg{Width: 110, Height: 30})
+
+	// 1. Local skill: [3 Info] tab shows local-only source, u opens "Save local version".
+	press(m, "[")
+	if !strings.Contains(m.View(), "Source: local only (no Git upstream)") {
+		t.Fatalf("missing local-only source in Info tab:\n%s", m.View())
+	}
+	writeSkill(t, filepath.Join(storage.Path, "alocal", "SKILL.md"), "edited local\n")
+	press(m, "r", "u")
+	if m.dialog == nil || m.dialog.title != "Save local version" {
+		t.Fatalf("expected Save local version dialog, got %+v", m.dialog)
+	}
+	special(m, tea.KeyEsc)
+
+	// 2. Trackable skill "guide": Info tab shows ref & U hint; U says already up to date.
+	press(m, "j")
+	if m.selectedSkill().Name != "guide" {
+		t.Fatalf("expected guide selected, got %+v", m.selectedSkill())
+	}
+	if !strings.Contains(m.View(), "press U to update from source") {
+		t.Fatalf("missing trackable source in Info tab:\n%s", m.View())
+	}
+	press(m, "U")
+	if !strings.Contains(m.status, "already up to date") {
+		t.Fatalf("expected up-to-date status, got %q", m.status)
+	}
+
+	// 3. Pinned skill "pinned": Info tab shows pinned; U opens pinned dialog.
+	press(m, "j")
+	if m.selectedSkill().Name != "pinned" {
+		t.Fatalf("expected pinned selected, got %+v", m.selectedSkill())
+	}
+	if !strings.Contains(m.View(), "pinned to") {
+		t.Fatalf("missing pinned source in Info tab:\n%s", m.View())
+	}
+	press(m, "U")
+	if m.dialog == nil || !strings.Contains(m.dialog.detail, "Pinned to") {
+		t.Fatalf("expected pinned dialog, got %+v", m.dialog)
+	}
+	special(m, tea.KeyEsc)
+
+	// 4. Dirty guide: U asks to save local version first; y opens Save local version; Enter saves.
+	press(m, "k")
+	guideFile := filepath.Join(storage.Path, "guide", "SKILL.md")
+	writeSkill(t, guideFile, "local clean line\n")
+	press(m, "U")
+	if m.dialog == nil || !m.dialog.confirm || !strings.Contains(m.dialog.title, "Unsaved local changes") {
+		t.Fatalf("expected dirty confirm dialog, got %+v", m.dialog)
+	}
+	press(m, "y")
+	if m.dialog == nil || m.dialog.title != "Save local version" {
+		t.Fatalf("expected Save local version after confirm, got %+v", m.dialog)
+	}
+	special(m, tea.KeyEnter)
+
+	// 5. Non-conflicting upstream update: U updates cleanly and reports transition.
+	writeSkill(t, filepath.Join(upstreamDir, "upstream.txt"), "new upstream file\n")
+	gitUpstream("add", "upstream.txt")
+	gitUpstream("commit", "-m", "Add file")
+	press(m, "U")
+	if !strings.Contains(m.status, "Updated guide from source") || !strings.Contains(m.status, "→") {
+		t.Fatalf("expected updated status, got %q", m.status)
+	}
+	if _, err := os.Stat(filepath.Join(storage.Path, "guide", "upstream.txt")); err != nil {
+		t.Fatalf("upstream file not pulled: %v", err)
+	}
+
+	// 6. Conflicting upstream update: U shows conflict dialog and preserves local content.
+	writeSkill(t, guideFile, "local conflict\n")
+	press(m, "u")
+	special(m, tea.KeyEnter)
+	writeSkill(t, filepath.Join(upstreamDir, "SKILL.md"), "upstream conflict\n")
+	gitUpstream("commit", "-am", "Conflicting line")
+	press(m, "U")
+	if !m.failed || m.dialog == nil || !strings.Contains(m.dialog.title, "Upstream merge conflict") {
+		t.Fatalf("expected conflict dialog: failed=%v dialog=%+v status=%q", m.failed, m.dialog, m.status)
+	}
+	if data, err := os.ReadFile(guideFile); err != nil || string(data) != "local conflict\n" {
+		t.Fatalf("local content overwritten on conflict: %q, %v", data, err)
 	}
 }

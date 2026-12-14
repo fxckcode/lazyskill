@@ -46,13 +46,13 @@ func run(args []string, stdout, stderr io.Writer) error {
 	flags.StringVar(&opts.name, "name", "", "store key for import/install")
 	flags.StringVar(&opts.ref, "ref", "", "Git branch, tag or commit to install")
 	flags.StringVar(&opts.description, "description", "", "description for create")
-	flags.StringVar(&opts.message, "message", "", "snapshot commit message")
+	flags.StringVar(&opts.message, "message", "", "commit message when saving a local version")
 	flags.StringVar(&opts.agent, "agent", "", "target agent ID or all")
 	flags.StringVar(&opts.scope, "scope", agents.Global, "sharing scope (global or project)")
 	flags.BoolVar(&opts.keepCopy, "keep-copy", false, "do not replace the imported source with a link")
 	flags.BoolVar(&opts.fix, "fix", false, "remove broken links into the store")
 	flags.BoolVar(&opts.force, "force", false, "rename or delete despite warnings about potentially dangling links")
-	flags.BoolVar(&opts.upstream, "upstream", false, "merge changes from the installed Git upstream")
+	flags.BoolVar(&opts.upstream, "upstream", false, "update from the installed Git source instead of saving a local version")
 	ordered := interspersed(flags, args)
 	flags.Usage = func() {
 		if end := len(ordered) - 1; end >= 0 {

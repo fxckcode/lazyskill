@@ -31,12 +31,13 @@ var helpText = strings.Join([]string{
 	"Space / s             Toggle agent sharing or open guided sharing",
 	"S                     Open guided share or unshare menu",
 	"i                     Import and link the selected skill",
-	"I / U                 Install from Git / update from upstream",
+	"I                     Install skill from Git source",
+	"U                     Update from Git source (upstream)",
 	"n / R / x             Create / rename / delete a stored skill",
 	"y / z                 Duplicate / restore a deleted skill",
 	"e                     Edit the skill in your editor",
 	"D                     Doctor and repair broken store links",
-	"u                     Save changes as a Git version",
+	"u                     Save local version (Git snapshot)",
 	"Enter / c             Restore the selected version",
 	"v                     Pin or clear a comparison version",
 	"[ / ]                 Switch Content, Diff, and Info tabs",
@@ -137,7 +138,7 @@ func (m *Model) View() string {
 	lines := m.previewLines()
 	offset := min(m.previewOffset, max(0, len(lines)-m.previewRows()))
 	right := box(title, lines[offset:], l.right, l.body, m.focus == previewPane)
-	hints := "lazyskill · ? help · ! error · Tab focus · [/] tabs · i import · n new · S share · q quit"
+	hints := "lazyskill · ? help · a agents · s/S share · u save version · U update source · i import · n new · q quit"
 	status := m.status
 	if status == "" {
 		status = "Ready · " + m.project
@@ -311,9 +312,24 @@ func (m *Model) previewLines() []string {
 	if skill.InStore {
 		lines = append(lines, "", "Store: "+skill.StorePath)
 		if m.dirty[skill.StorePath] {
-			lines = append(lines, "Git: unsaved changes (*)")
+			lines = append(lines, "Local version: unsaved changes (*) — press u to save local version")
 		} else {
-			lines = append(lines, "Git: no unsaved changes")
+			lines = append(lines, "Local version: clean (no unsaved changes)")
+		}
+		if m.upstream != nil {
+			source := m.upstream.Source
+			ref := source.Ref
+			if ref == "" {
+				ref = "HEAD"
+			}
+			switch {
+			case !m.upstream.HasSource:
+				lines = append(lines, "Source: local only (no Git upstream)")
+			case m.upstream.Pinned:
+				lines = append(lines, fmt.Sprintf("Source: Git %s (pinned to %s · %s — will not auto-update)", source.URL, ref, shortCommit(source.Commit)))
+			default:
+				lines = append(lines, fmt.Sprintf("Source: Git %s (ref %s · %s — press U to update from source)", source.URL, ref, shortCommit(source.Commit)))
+			}
 		}
 	} else {
 		lines = append(lines, "", "Store: not imported (i to import)")

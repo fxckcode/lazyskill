@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -475,5 +476,123 @@ func TestBatchShareDetectedDefaultAndCLIOutput(t *testing.T) {
 		results[1].Agent != "cursor" || results[1].Status != "error" || !strings.Contains(results[1].Error, "already exists") ||
 		results[2].Agent != "pi" || results[2].Status != "linked" {
 		t.Fatalf("unexpected json results: %+v", results)
+	}
+}
+
+func TestUpdateRejectsMessageWithUpstream(t *testing.T) {
+	o := commandOptions{upstream: true, message: "local"}
+	err := o.run("update", []string{"guide"}, t.TempDir(), t.TempDir(), store.New(t.TempDir()), io.Discard, io.Discard)
+	var usage usageError
+	if !errors.As(err, &usage) {
+		t.Fatalf("expected usage error, got %v", err)
+	}
+}
+
+func TestUpdateUpstreamCLIOutcomes(t *testing.T) {
+	root := t.TempDir()
+	home, project, storePath := filepath.Join(root, "home"), filepath.Join(root, "project"), filepath.Join(root, "store")
+	for _, dir := range []string{home, project} {
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+
+	upstreamDir := filepath.Join(root, "upstream")
+	gitUpstream := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", upstreamDir}, args...)...)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	if err := os.MkdirAll(upstreamDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	gitUpstream("init")
+	gitUpstream("config", "--local", "user.name", "test")
+	gitUpstream("config", "--local", "user.email", "test@local")
+	gitUpstream("config", "--local", "commit.gpgsign", "false")
+	if err := os.WriteFile(filepath.Join(upstreamDir, "SKILL.md"), []byte("base\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	gitUpstream("add", "SKILL.md")
+	gitUpstream("commit", "-m", "Base")
+	base := gitUpstream("rev-parse", "HEAD")
+
+	args := []string{"--store", storePath, "--dir", project}
+	for _, cmdArgs := range [][]string{
+		{"create", "local"},
+		{"install", upstreamDir, "--name", "guide"},
+		{"install", upstreamDir, "--name", "pinned", "--ref", base},
+	} {
+		if err := run(append(append([]string{}, args...), cmdArgs...), io.Discard, io.Discard); err != nil {
+			t.Fatalf("%v: %v", cmdArgs, err)
+		}
+	}
+
+	if err := run(append(args, "update", "local", "--upstream"), io.Discard, io.Discard); err == nil || !strings.Contains(err.Error(), "no Git upstream") {
+		t.Fatalf("local update --upstream = %v", err)
+	}
+
+	var out bytes.Buffer
+	if err := run(append(args, "update", "guide", "--upstream"), &out, io.Discard); err != nil || !strings.Contains(out.String(), "guide is already up to date") {
+		t.Fatalf("up_to_date text = %q, %v", out.String(), err)
+	}
+
+	out.Reset()
+	if err := run(append(args, "update", "guide", "--upstream", "--json"), &out, io.Discard); err != nil {
+		t.Fatalf("up_to_date json: %v", err)
+	}
+	var res struct {
+		Outcome        string `json:"outcome"`
+		PreviousCommit string `json:"previous_commit"`
+		Commit         string `json:"commit"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &res); err != nil || res.Outcome != "up_to_date" {
+		t.Fatalf("up_to_date json = %q, %+v, %v", out.String(), res, err)
+	}
+
+	out.Reset()
+	if err := run(append(args, "update", "pinned", "--upstream"), &out, io.Discard); err != nil || !strings.Contains(out.String(), "pinned is pinned to") {
+		t.Fatalf("pinned text = %q, %v", out.String(), err)
+	}
+
+	if err := os.WriteFile(filepath.Join(storePath, "guide", "SKILL.md"), []byte("dirty\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := run(append(args, "update", "guide", "--upstream"), io.Discard, io.Discard); err == nil || !strings.Contains(err.Error(), "unsaved") {
+		t.Fatalf("dirty update --upstream = %v", err)
+	}
+	if err := run(append(args, "update", "guide", "--message", "local edit"), io.Discard, io.Discard); err != nil {
+		t.Fatalf("local save failed: %v", err)
+	}
+
+	if err := os.WriteFile(filepath.Join(upstreamDir, "extra.txt"), []byte("from upstream\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	gitUpstream("add", "extra.txt")
+	gitUpstream("commit", "-m", "Upstream 1")
+
+	out.Reset()
+	if err := run(append(args, "update", "guide", "--upstream"), &out, io.Discard); err != nil || !strings.Contains(out.String(), "Updated guide from source (") || !strings.Contains(out.String(), "->") {
+		t.Fatalf("updated text = %q, %v", out.String(), err)
+	}
+
+	if err := os.WriteFile(filepath.Join(upstreamDir, "extra2.txt"), []byte("from upstream 2\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	gitUpstream("add", "extra2.txt")
+	gitUpstream("commit", "-m", "Upstream 2")
+
+	out.Reset()
+	if err := run(append(args, "update", "guide", "--upstream", "--json"), &out, io.Discard); err != nil {
+		t.Fatalf("updated json: %v", err)
+	}
+	if err := json.Unmarshal(out.Bytes(), &res); err != nil || res.Outcome != "updated" || res.Commit == res.PreviousCommit {
+		t.Fatalf("updated json = %q, %+v, %v", out.String(), res, err)
 	}
 }

@@ -48,6 +48,9 @@ func (o commandOptions) run(command string, args []string, home, project string,
 	if o.includeUndetected && command != "share" && command != "unshare" {
 		return usageError{errors.New("--include-undetected is only supported by share and unshare")}
 	}
+	if command == "update" && o.upstream && o.message != "" {
+		return usageError{errors.New("--message cannot be combined with --upstream")}
+	}
 	encode := json.NewEncoder(out)
 	writeText := func(key, text string) error {
 		if o.json {
@@ -212,7 +215,22 @@ func (o commandOptions) run(command string, args []string, home, project string,
 		err = linkErr
 	case "update":
 		if o.upstream {
-			err = storage.UpdateFromUpstream(name)
+			result, updateErr := storage.UpdateFromUpstreamResult(name)
+			if updateErr != nil {
+				return updateErr
+			}
+			if o.json {
+				return encode.Encode(result)
+			}
+			switch result.Outcome {
+			case store.UpstreamUpdated:
+				_, err = fmt.Fprintf(out, "Updated %s from source (%s -> %s)\n", name, shortHash(result.PreviousCommit), shortHash(result.Commit))
+			case store.UpstreamUpToDate:
+				_, err = fmt.Fprintf(out, "%s is already up to date (%s)\n", name, shortHash(result.Commit))
+			case store.UpstreamPinned:
+				_, err = fmt.Fprintf(out, "%s is pinned to %s (%s); not updated\n", name, result.Ref, shortHash(result.Commit))
+			}
+			return err
 		} else {
 			err = storage.UpdateSkill(name, o.message)
 		}
@@ -306,4 +324,11 @@ func findSkill(skills []agents.Skill, query string) (agents.Skill, error) {
 		return agents.Skill{}, fmt.Errorf("skill %q not found", query)
 	}
 	return agents.Skill{}, fmt.Errorf("skill %q is ambiguous; use its store key or full installation path", query)
+}
+
+func shortHash(hash string) string {
+	if len(hash) > 7 {
+		return hash[:7]
+	}
+	return hash
 }

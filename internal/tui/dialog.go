@@ -132,7 +132,7 @@ func (m *Model) newDialog() {
 func (m *Model) snapshotDialog() tea.Cmd {
 	skill := m.selectedSkill()
 	if skill == nil || !skill.InStore {
-		m.setStatus("Import a skill with i before saving a version", nil)
+		m.setStatus("Import a skill with i before saving a local version", nil)
 		return nil
 	}
 	key, label, storage, identity := storeKey(skill), skill.Name, m.store, skill.Identity()
@@ -146,8 +146,8 @@ func (m *Model) snapshotDialog() tea.Cmd {
 				m.setStatus("No changes to save", err)
 				return
 			}
-			m.dialog = &dialog{title: "Snapshot commit message", text: "Update " + label, submit: func(message string) tea.Cmd {
-				return m.perform("Snapshot "+key, func() error { return storage.UpdateSkill(key, message) })
+			m.dialog = &dialog{title: "Save local version", detail: "Save local edits to this skill's Git history (does not fetch from remote).", text: "Update " + label, submit: func(message string) tea.Cmd {
+				return m.perform("Saved local version of "+key, func() error { return storage.UpdateSkill(key, message) })
 			}}
 		}
 	})
@@ -412,14 +412,54 @@ func (m *Model) installDialog() {
 	}}
 }
 
+type upstreamResult struct {
+	name   string
+	result store.UpstreamUpdateResult
+	err    error
+}
+
+func shortCommit(hash string) string {
+	if len(hash) > 7 {
+		return hash[:7]
+	}
+	return hash
+}
 func (m *Model) upstreamUpdate() tea.Cmd {
 	skill := m.selectedSkill()
 	if skill == nil || !skill.InStore {
-		m.setStatus("No stored skill selected", nil)
+		m.setStatus("Import a skill first; only Git-installed skills have a remote source", nil)
 		return nil
 	}
-	key := storeKey(skill)
-	return m.perform("Upstream update "+key, func() error { return m.store.UpdateFromUpstream(key) })
+	key, name, identity, storage := storeKey(skill), skill.Name, skill.Identity(), m.store
+	return m.queryStore(func(ctx context.Context) func(*Model) {
+		status, err := storage.UpstreamStatusContext(ctx, key)
+		return func(m *Model) {
+			if current := m.selectedSkill(); current == nil || current.Identity() != identity || m.dialog != nil {
+				return
+			}
+			if err != nil {
+				m.setStatus("Inspect source failed", err)
+				return
+			}
+			if !status.HasSource {
+				m.dialog = &dialog{title: "Update from source · " + name, detail: "No Git source configured.\nThis skill was imported or created locally, so there is no remote repository to update from.\nPress u to save local versions instead."}
+				return
+			}
+			if status.Pinned {
+				m.dialog = &dialog{title: "Update from source · " + name, detail: fmt.Sprintf("Pinned to %s (%s)\n%s\nPinned installs are not updated automatically.", status.Source.Ref, shortCommit(status.Source.Commit), status.Source.URL)}
+				return
+			}
+			if status.Dirty {
+				m.dialog = &dialog{title: "Unsaved local changes · " + name, detail: "Local edits must be saved first.\nSave local version now? (y/n)", confirm: true, submit: func(string) tea.Cmd { return m.snapshotDialog() }}
+				return
+			}
+			m.busy = "Updating " + name + " from source"
+			m.previewCmd = func() tea.Msg {
+				result, err := storage.UpdateFromUpstreamResult(key)
+				return upstreamResult{name: name, result: result, err: err}
+			}
+		}
+	})
 }
 
 func (m *Model) editSkill() tea.Cmd {
